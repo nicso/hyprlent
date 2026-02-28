@@ -6,34 +6,24 @@
 ;
 ;  Ergo-L nav keys :  R=left  I=right  D=up  T=down
 ;
-;  Directional focus   (Win+Shift)
-;    Win+Shift+R/I/D/T  →  focus in direction
+;  Directional focus + resize   (Win+Shift)
+;    Win+Shift+R/I  →  scroll left/right (niri-style: target fills monitor, others slide off)
+;    Win+Shift+D/T  →  widen / narrow active window  (1/3 → 1/2 → 2/3 → full)
 ;
-;  Window snap         (Win+Ctrl)
-;    Win+Ctrl+R         →  left half
-;    Win+Ctrl+I         →  right half
-;    Win+Ctrl+D         →  top half
-;    Win+Ctrl+T         →  bottom half
-;    Win+Ctrl+D+R       →  top-left quarter
-;    Win+Ctrl+D+I       →  top-right quarter
-;    Win+Ctrl+T+R       →  bottom-left quarter
-;    Win+Ctrl+T+I       →  bottom-right quarter
+;  Window reorder      (Win+Ctrl)
+;    Win+Ctrl+R         →  move active window one slot left  in the strip
+;    Win+Ctrl+I         →  move active window one slot right in the strip
 ; ─────────────────────────────────────────────────────────────────
 
 ; ── Focus ────────────────────────────────────────────────────────
 #+r:: FocusDirection("left")
 #+i:: FocusDirection("right")
-#+d:: FocusDirection("up")
-#+t:: FocusDirection("down")
+#+d:: ResizeWindow("grow")
+#+t:: ResizeWindow("shrink")
 
-; ── Snap ─────────────────────────────────────────────────────────
-; Snaps immediately on keydown. Hold the primary key to get a half,
-; then press a perpendicular key while still holding to refine to a quarter.
-;   e.g. hold R → left half ;  then add D → top-left quarter
-^#r:: SnapWindow("r")
-^#i:: SnapWindow("i")
-^#d:: SnapWindow("d")
-^#t:: SnapWindow("t")
+; ── Reorder ──────────────────────────────────────────────────────
+^#r:: SwapWindow("left")
+^#i:: SwapWindow("right")
 
 
 ; ── Helpers ───────────────────────────────────────────────────────
@@ -76,61 +66,212 @@ IsVisibleAtCenter(hwnd, wx, wy, ww, wh) {
     return hRoot = hwnd
 }
 
-; Moves focus to the nearest visible window in the given direction.
-; Only windows whose centre point is not covered by another window are considered.
-; dir ∈ { "left", "right", "up", "down" }
+; Returns the HMONITOR for a given window.
+GetWindowMonitor(hwnd) {
+    return DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 2, "Ptr")
+}
+
+global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-right
+global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
+global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
+
+; Scrolls left or right in niri style:
+; windows on the same monitor live in a persistent ordered strip; the target
+; fills the monitor and all neighbours slide off-screen to the sides.
+; New windows are appended to the right of the strip.  No wrap at edges.
+; dir ∈ { "left", "right" }
 FocusDirection(dir) {
 
     try {
         curHwnd := WinGetID("A")
-        WinGetPos(&cx, &cy, &cw, &ch, "ahk_id " curHwnd)
     } catch {
         return
     }
 
-    curMidX := cx + cw / 2
-    curMidY := cy + ch / 2
+    curMon := GetWindowMonitor(curHwnd)
 
-    bestHwnd  := 0
-    bestScore := 0x7FFFFFFF
+    ; ── Get monitor work area ─────────────────────────────────────
+    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
+    monW := monRight  - monLeft
+    monH := monBottom - monTop
 
+    ; ── Prune closed/invalid windows from all workspaces ─────────
+    ; We track logical ownership in g_windowMonitor so we never rely on
+    ; MonitorFromWindow for windows we have already repositioned off-screen.
+    for mon, ws in g_workspaces {
+        pruned := []
+        for hwnd in ws {
+            try {
+                if IsValidTarget(hwnd) {
+                    pruned.Push(hwnd)
+                    continue
+                }
+            } catch {
+            }
+            ; window gone or invalid — release ownership
+            if g_windowMonitor.Has(hwnd)
+                g_windowMonitor.Delete(hwnd)
+        }
+        g_workspaces[mon] := pruned
+    }
+
+    if !g_workspaces.Has(curMon)
+        g_workspaces[curMon] := []
+
+    ; ── Discover new windows on curMon not yet owned ─────────────
+    newWindows := []
     for hwnd in WinGetList() {
-        if hwnd = curHwnd
-            continue
         try {
             if !IsValidTarget(hwnd)
+                continue
+            if g_windowMonitor.Has(hwnd)
+                continue            ; already owned by some workspace
+            if GetWindowMonitor(hwnd) != curMon
                 continue
             WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
         } catch {
             continue
         }
+        newWindows.Push({hwnd: hwnd, midX: wx + ww / 2})
+    }
 
-        ; Skip windows hidden behind others
-        if !IsVisibleAtCenter(hwnd, wx, wy, ww, wh)
-            continue
-
-        wMidX := wx + ww / 2
-        wMidY := wy + wh / 2
-        dx    := wMidX - curMidX
-        dy    := wMidY - curMidY
-
-        ; Centre-based directional gate
-        if (dir = "left"  && dx >= 0) || (dir = "right" && dx <= 0)
-            || (dir = "up" && dy >= 0) || (dir = "down"  && dy <= 0)
-            continue
-
-        score := (dir = "left" || dir = "right")
-            ? Abs(dx) + Abs(dy) * 2
-            : Abs(dy) + Abs(dx) * 2
-
-        if score < bestScore {
-            bestScore := score
-            bestHwnd  := hwnd
+    ; Sort new windows by centre X ascending (insertion sort)
+    loop newWindows.Length - 1 {
+        i := A_Index
+        loop newWindows.Length - i {
+            j := i + A_Index - 1
+            if newWindows[j].midX > newWindows[j + 1].midX {
+                tmp             := newWindows[j]
+                newWindows[j]   := newWindows[j + 1]
+                newWindows[j+1] := tmp
+            }
         }
     }
 
-    if bestHwnd
-        WinActivate("ahk_id " bestHwnd)
+    ; Append new windows to the right and register ownership
+    for entry in newWindows {
+        g_workspaces[curMon].Push(entry.hwnd)
+        g_windowMonitor[entry.hwnd] := curMon
+    }
+
+    ; Edge-case guard: ensure the active window is owned by curMon
+    if !g_windowMonitor.Has(curHwnd) {
+        g_workspaces[curMon].Push(curHwnd)
+        g_windowMonitor[curHwnd] := curMon
+    }
+
+    ws := g_workspaces[curMon]
+
+    ; ── Navigate ─────────────────────────────────────────────────
+    curIdx := 0
+    for idx, hwnd in ws {
+        if hwnd = curHwnd {
+            curIdx := idx
+            break
+        }
+    }
+
+    if curIdx = 0
+        return
+
+    targetIdx := (dir = "left") ? curIdx - 1 : curIdx + 1
+
+    ; Clamp at edges — do nothing if already at boundary
+    if targetIdx < 1 || targetIdx > ws.Length
+        return
+
+    ; ── Activate target ──────────────────────────────────────────
+    targetHwnd := ws[targetIdx]
+    if WinGetMinMax("ahk_id " targetHwnd) = -1
+        WinRestore("ahk_id " targetHwnd)
+    WinActivate("ahk_id " targetHwnd)
+
+    ; ── Reposition strip ─────────────────────────────────────────
+    RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH)
+}
+
+
+; Cycles the active window's width through 1/3 → 1/2 → 2/3 → full
+; and immediately repositions the strip.
+; dir ∈ { "grow", "shrink" }
+ResizeWindow(dir) {
+    global g_workspaces, g_windowWidth
+
+    try {
+        curHwnd := WinGetID("A")
+    } catch {
+        return
+    }
+
+    steps   := [1/3, 1/2, 2/3, 1.0]
+    curFrac := g_windowWidth.Has(curHwnd) ? g_windowWidth[curHwnd] : 0.5
+
+    stepIdx := 2   ; default: 1/2
+    for i, s in steps {
+        if Abs(s - curFrac) < 0.01 {
+            stepIdx := i
+            break
+        }
+    }
+
+    newStepIdx := Max(1, Min(steps.Length, stepIdx + (dir = "grow" ? 1 : -1)))
+    g_windowWidth[curHwnd] := steps[newStepIdx]
+
+    curMon := GetWindowMonitor(curHwnd)
+    if !g_workspaces.Has(curMon)
+        return
+
+    ws := g_workspaces[curMon]
+    wsIdx := 0
+    for idx, hwnd in ws {
+        if hwnd = curHwnd {
+            wsIdx := idx
+            break
+        }
+    }
+    if wsIdx = 0
+        return
+
+    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
+    monW := monRight - monLeft
+    monH := monBottom - monTop
+
+    RepositionStrip(ws, wsIdx, monLeft, monTop, monW, monH)
+}
+
+
+; Lays out all windows in the strip so they fill exactly the monitor width.
+; The focused window (targetIdx) gets its stored fraction of monW.
+; All other windows split the remaining space in equal shares.
+; The last window absorbs any rounding remainder (≤ n−1 px, imperceptible).
+RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
+    global g_windowWidth
+
+    n := ws.Length
+    if n = 0
+        return
+
+    if n = 1 {
+        try WinMove(monLeft, monTop, monW, monH, "ahk_id " ws[1])
+        return
+    }
+
+    focusFrac := g_windowWidth.Has(ws[targetIdx]) ? g_windowWidth[ws[targetIdx]] : 0.5
+    focusW    := Round(focusFrac * monW)
+    focusW    := Min(focusW, monW - (n - 1))   ; every other window gets ≥ 1 px
+    otherW    := (monW - focusW) // (n - 1)
+
+    x := monLeft
+    for i, hwnd in ws {
+        if i = n                 ; last window absorbs rounding remainder
+            w := monLeft + monW - x
+        else if i = targetIdx
+            w := focusW
+        else
+            w := otherW
+        try WinMove(x, monTop, w, monH, "ahk_id " hwnd)
+        x += w
+    }
 }
 
 
@@ -149,46 +290,49 @@ GetMonitorWorkArea(hwnd, &mLeft, &mTop, &mRight, &mBottom) {
     mBottom := NumGet(info, 32, "Int")
 }
 
-; Snaps the active window to a half or quarter of its monitor.
-; key    : the snap key that was just pressed (r/i/d/t)
-; Other snap keys already held are detected via GetKeyState.
-SnapWindow(key) {
+; Moves the active window one slot left or right in the strip,
+; swapping it with its neighbour.  No wrap at edges.
+; dir ∈ { "left", "right" }
+SwapWindow(dir) {
+    global g_workspaces
+
     try {
-        hwnd := WinGetID("A")
+        curHwnd := WinGetID("A")
     } catch {
         return
     }
 
-    hasLeft  := (key = "r") || GetKeyState("r", "P")
-    hasRight := (key = "i") || GetKeyState("i", "P")
-    hasUp    := (key = "d") || GetKeyState("d", "P")
-    hasDown  := (key = "t") || GetKeyState("t", "P")
+    curMon := GetWindowMonitor(curHwnd)
+    if !g_workspaces.Has(curMon)
+        return
 
-    ; ── get monitor work area ────────────────────────────────────
-    GetMonitorWorkArea(hwnd, &mLeft, &mTop, &mRight, &mBottom)
-    mW := mRight  - mLeft
-    mH := mBottom - mTop
+    ws := g_workspaces[curMon]
 
-    ; ── compute snap rect ────────────────────────────────────────
-    if hasLeft && !hasRight
-        snapX := mLeft,            snapW := mW / 2
-    else if hasRight && !hasLeft
-        snapX := mLeft + mW / 2,   snapW := mW / 2
-    else
-        snapX := mLeft,            snapW := mW
+    curIdx := 0
+    for idx, hwnd in ws {
+        if hwnd = curHwnd {
+            curIdx := idx
+            break
+        }
+    }
+    if curIdx = 0
+        return
 
-    if hasUp && !hasDown
-        snapY := mTop,             snapH := mH / 2
-    else if hasDown && !hasUp
-        snapY := mTop  + mH / 2,   snapH := mH / 2
-    else
-        snapY := mTop,             snapH := mH
+    swapIdx := (dir = "left") ? curIdx - 1 : curIdx + 1
+    if swapIdx < 1 || swapIdx > ws.Length
+        return
 
-    ; ── apply ────────────────────────────────────────────────────
-    if WinGetMinMax("ahk_id " hwnd) = 1
-        WinRestore("ahk_id " hwnd)
+    tmp           := ws[curIdx]
+    ws[curIdx]    := ws[swapIdx]
+    ws[swapIdx]   := tmp
+    g_workspaces[curMon] := ws
 
-    WinMove(snapX, snapY, snapW, snapH, "ahk_id " hwnd)
+    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
+    monW := monRight - monLeft
+    monH := monBottom - monTop
+
+    ; curHwnd has moved to swapIdx — reposition with it still as focus
+    RepositionStrip(ws, swapIdx, monLeft, monTop, monW, monH)
 }
 
 
