@@ -75,6 +75,65 @@ global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-ri
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
 
+; ── Animation engine ──────────────────────────────────────────────
+; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
+global g_anims := Map()
+global ANIM_DUR := 120   ; ms — tweak to taste
+
+; Ease-in-out cubic  (0 → 0, 1 → 1, smooth at both ends)
+_Ease(t) => t < 0.5 ? 4*t*t*t : 1 - (-2*t+2)**3/2
+
+; Schedule a smooth move for one window.
+; Calling again mid-flight updates the target immediately (interrupt-safe).
+_AnimStart(hwnd, x2, y2, w2, h2) {
+    global g_anims, ANIM_DUR
+    if g_anims.Has(hwnd) {
+        ; already moving — start from current position to avoid jump
+        a := g_anims[hwnd]
+        t := Min((A_TickCount - a.t0) / a.dur, 1.0)
+        e := _Ease(t)
+        x1 := Round(a.x1 + (a.x2 - a.x1) * e)
+        y1 := Round(a.y1 + (a.y2 - a.y1) * e)
+        w1 := Round(a.w1 + (a.w2 - a.w1) * e)
+        h1 := Round(a.h1 + (a.h2 - a.h1) * e)
+    } else {
+        try WinGetPos(&x1, &y1, &w1, &h1, "ahk_id " hwnd)
+        catch
+            return
+    }
+    g_anims[hwnd] := {x1:x1, y1:y1, w1:w1, h1:h1,
+                      x2:x2, y2:y2, w2:w2, h2:h2,
+                      t0: A_TickCount, dur: ANIM_DUR}
+    SetTimer(_AnimTick, 16)
+}
+
+_AnimTick() {
+    global g_anims
+    ; SWP flags: NOZORDER(4)|NOACTIVATE(10)|ASYNCWINDOWPOS(4000)
+    ; ASYNCWINDOWPOS posts the move without waiting for the window's thread —
+    ; critical for Chrome/Electron which have slow message queues.
+    static SWP := 0x4014
+    allDone := true
+    for hwnd, a in g_anims.Clone() {
+        t := (A_TickCount - a.t0) / a.dur
+        if t >= 1.0 {
+            DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                "Int", a.x2, "Int", a.y2, "Int", a.w2, "Int", a.h2, "UInt", SWP)
+            g_anims.Delete(hwnd)
+        } else {
+            e := _Ease(t)
+            DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                "Int", Round(a.x1+(a.x2-a.x1)*e),
+                "Int", Round(a.y1+(a.y2-a.y1)*e),
+                "Int", Round(a.w1+(a.w2-a.w1)*e),
+                "Int", Round(a.h1+(a.h2-a.h1)*e), "UInt", SWP)
+            allDone := false
+        }
+    }
+    if allDone
+        SetTimer(_AnimTick, 0)
+}
+
 ; Scrolls left or right in niri style:
 ; windows on the same monitor live in a persistent ordered strip; the target
 ; fills the monitor and all neighbours slide off-screen to the sides.
@@ -252,7 +311,7 @@ RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
         return
 
     if n = 1 {
-        try WinMove(monLeft, monTop, monW, monH, "ahk_id " ws[1])
+        _AnimStart(ws[1], monLeft, monTop, monW, monH)
         return
     }
 
@@ -269,7 +328,7 @@ RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
             w := focusW
         else
             w := otherW
-        try WinMove(x, monTop, w, monH, "ahk_id " hwnd)
+        _AnimStart(hwnd, x, monTop, w, monH)
         x += w
     }
 }
@@ -378,8 +437,12 @@ BorderCleanup(reason, code) {
     CallbackFree(g_hEvtCb)
     if g_prevHwnd
         try SetBorderColor(g_prevHwnd, BORDER_INACTIVE)
+    DllCall("winmm\timeEndPeriod", "UInt", 1)
     return 0
 }
+
+; 1ms timer resolution — required for smooth 60fps SetTimer animations.
+DllCall("winmm\timeBeginPeriod", "UInt", 1)
 
 ; ── Register the event hook ───────────────────────────────────────
 g_hEvtCb   := CallbackCreate(BorderCallback, "Fast", 7)
