@@ -15,7 +15,7 @@
 ;  Window reorder      (Win+Ctrl)
 ;    Win+Ctrl+R         →  move active window one slot left  in the strip
 ;    Win+Ctrl+I         →  move active window one slot right in the strip
-;    Win+Ctrl+W         →  close active window
+;    Win+Shift+Q        →  close active window
 ; ─────────────────────────────────────────────────────────────────
 
 ; ── Focus / resize ───────────────────────────────────────────────
@@ -29,7 +29,9 @@
 ^#SC026:: SwapWindow("right")       ; Ergo-L I  (QWERTY L)
 
 ; ── Window management ─────────────────────────────────────────────
-^#SC011:: WinClose("A")             ; Win+Ctrl+W — close active window
+#+SC010:: {                          ; Win+Shift+Q — close active window
+    Send("{LWin up}{RWin up}{LShift up}{RShift up}!{F4}")
+}
 
 
 ; ── Helpers ───────────────────────────────────────────────────────
