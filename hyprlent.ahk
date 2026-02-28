@@ -15,6 +15,7 @@
 ;  Window reorder      (Win+Ctrl)
 ;    Win+Ctrl+R         →  move active window one slot left  in the strip
 ;    Win+Ctrl+I         →  move active window one slot right in the strip
+;    Win+Ctrl+W         →  close active window
 ; ─────────────────────────────────────────────────────────────────
 
 ; ── Focus / resize ───────────────────────────────────────────────
@@ -26,6 +27,9 @@
 ; ── Reorder ──────────────────────────────────────────────────────
 ^#SC024:: SwapWindow("left")        ; Ergo-L R  (QWERTY J)
 ^#SC026:: SwapWindow("right")       ; Ergo-L I  (QWERTY L)
+
+; ── Window management ─────────────────────────────────────────────
+^#SC011:: WinClose("A")             ; Win+Ctrl+W — close active window
 
 
 ; ── Helpers ───────────────────────────────────────────────────────
@@ -77,8 +81,8 @@ global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-ri
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
 global g_bandeaux     := Map()   ; HWND (Ptr)     → Gui (thin sidebar overlay)
-global BANDEAU_W        := 28    ; px — width of each sidebar bandeau
-global BANDEAU_GAP      := 8     ; px — gap between bandeaux and focused window
+global BANDEAU_W        := 40    ; px — width of each sidebar bandeau
+global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused window
 global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
 
 ; ── Animation engine ──────────────────────────────────────────────
@@ -334,9 +338,26 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
     b.BackColor := bgColor
     b.MarginX := 0
     b.MarginY := 0
-    b.SetFont("s11 cC8C8D4", "Segoe UI")
-    ctrl := b.Add("Text", "x0 y0 w" BANDEAU_W " h" monH " Center Background" bgColor, vertical)
+    b.SetFont("s9 cC8C8D4", "Segoe UI")
+    ; 1px border strips on left and right edges, text centred in the remaining width
+    borderColor := "2D2D45"
+    b.Add("Text", "x0 y0 w1 h" monH " Background" borderColor)
+    b.Add("Text", "x" (BANDEAU_W - 1) " y0 w1 h" monH " Background" borderColor)
+    ctrl := b.Add("Text", "x1 y0 w" (BANDEAU_W - 2) " h" monH " +0x1 Background" bgColor, vertical)
     b.Show("x" x " y" monTop " w" BANDEAU_W " h" monH " NoActivate")
+
+    ; Hard-clip the window to its exact pixel bounds.
+    ; Windows 11 DWM silently extends the non-client frame beyond the declared size,
+    ; causing the rightmost bandeau to bleed onto the adjacent monitor.
+    ; SetWindowRgn enforces a strict clip region — no pixel renders outside it.
+    ; (SetWindowRgn takes ownership of the region; do not DeleteObject it.)
+    hRgn := DllCall("CreateRectRgn", "Int", 0, "Int", 0, "Int", BANDEAU_W, "Int", monH, "Ptr")
+    DllCall("SetWindowRgn", "Ptr", b.Hwnd, "Ptr", hRgn, "Int", 1)
+
+    ; Disable DWM shadow — without this the shadow bleeds past the monitor edge
+    ; onto the adjacent screen.  DWMWA_NCRENDERING_POLICY=2, DWMNCRP_DISABLED=2.
+    DllCall("Dwmapi\DwmSetWindowAttribute",
+        "Ptr", b.Hwnd, "UInt", 2, "Int*", 2, "UInt", 4)
 
     ; Place the bandeau below the taskbar in z-order so the taskbar stays on top.
     ; Both are WS_EX_TOPMOST; SetWindowPos controls their relative stacking.
@@ -452,8 +473,9 @@ RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
         tileAreaX := monLeft + nBLeft * step
         tileAreaW := monW - (nBLeft + nBRight) * step
 
-        ; Focused window gets its fraction of monW, clamped to tile area
-        focusW := Round(focusFrac * monW)
+        ; Focused window gets its fraction of the tile area (not full monW)
+        ; so the proportion stays consistent regardless of how many bandeaux surround it.
+        focusW := Round(focusFrac * tileAreaW)
         focusW := Min(focusW, tileAreaW - (nTiles - 1))
         otherW := nTiles > 1 ? (tileAreaW - focusW) // (nTiles - 1) : 0
 
