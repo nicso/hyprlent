@@ -8,8 +8,9 @@
 ;  Ergo-L → QWERTY equivalent :  R=J  I=L  D=I  T=K
 ;
 ;  Directional focus + resize   (Win+Shift)
-;    Win+Shift+R/I  →  scroll left/right (niri-style: target fills monitor, others slide off)
-;    Win+Shift+D/T  →  widen / narrow active window  (1/3 → 1/2 → 2/3 → full)
+;    Win+Shift+R/I  →  scroll left/right
+;    Win+Shift+D    →  back to bandeau mode (focused fills all, others → thin sidebars)
+;    Win+Shift+T    →  enter split view  (2/3 → 1/2 → 1/3 of monitor width)
 ;
 ;  Window reorder      (Win+Ctrl)
 ;    Win+Ctrl+R         →  move active window one slot left  in the strip
@@ -75,6 +76,9 @@ GetWindowMonitor(hwnd) {
 global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-right
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
+global g_bandeaux     := Map()   ; HWND (Ptr)     → Gui (thin sidebar overlay)
+global BANDEAU_W      := 28      ; px — width of each sidebar bandeau
+global BANDEAU_GAP    := 8       ; px — gap between bandeaux and focused window
 
 ; ── Animation engine ──────────────────────────────────────────────
 ; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
@@ -168,9 +172,10 @@ FocusDirection(dir) {
                 }
             } catch {
             }
-            ; window gone or invalid — release ownership
+            ; window gone or invalid — release ownership and destroy its bandeau
             if g_windowMonitor.Has(hwnd)
                 g_windowMonitor.Delete(hwnd)
+            _HideBandeau(hwnd)
         }
         g_workspaces[mon] := pruned
     }
@@ -264,9 +269,9 @@ ResizeWindow(dir) {
     }
 
     steps   := [1/3, 1/2, 2/3, 1.0]
-    curFrac := g_windowWidth.Has(curHwnd) ? g_windowWidth[curHwnd] : 0.5
+    curFrac := g_windowWidth.Has(curHwnd) ? g_windowWidth[curHwnd] : 1.0
 
-    stepIdx := 2   ; default: 1/2
+    stepIdx := 4   ; default: full (bandeau mode)
     for i, s in steps {
         if Abs(s - curFrac) < 0.01 {
             stepIdx := i
@@ -300,37 +305,145 @@ ResizeWindow(dir) {
 }
 
 
-; Lays out all windows in the strip so they fill exactly the monitor width.
-; The focused window (targetIdx) gets its stored fraction of monW.
-; All other windows split the remaining space in equal shares.
-; The last window absorbs any rounding remainder (≤ n−1 px, imperceptible).
+; Creates (or replaces) the thin sidebar GUI for a non-focused window.
+_ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
+    global g_bandeaux, BANDEAU_W
+
+    title := ""
+    try title := WinGetTitle("ahk_id " hwnd)
+
+    _HideBandeau(hwnd)   ; destroy stale instance before recreating
+
+    try WinMove(x - 32768, monTop, BANDEAU_W, monH, "ahk_id " hwnd)
+
+    vertical := ""
+    loop StrLen(title)
+        vertical .= SubStr(title, A_Index, 1) . "`n"
+
+    b := Gui("+AlwaysOnTop -Caption -Border +ToolWindow")
+    b.BackColor := bgColor
+    b.MarginX := 0
+    b.MarginY := 0
+    b.SetFont("s11 cC8C8D4", "Segoe UI")
+    ctrl := b.Add("Text", "x0 y0 w" BANDEAU_W " h" monH " Center Background" bgColor, vertical)
+    b.Show("x" x " y" monTop " w" BANDEAU_W " h" monH " NoActivate")
+
+    ; Place the bandeau below the taskbar in z-order so the taskbar stays on top.
+    ; Both are WS_EX_TOPMOST; SetWindowPos controls their relative stacking.
+    hTaskbar := DllCall("FindWindow", "Str", "Shell_TrayWnd", "Ptr", 0, "Ptr")
+    if hTaskbar
+        DllCall("SetWindowPos", "Ptr", b.Hwnd, "Ptr", hTaskbar,
+            "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13) ; SWP_NOMOVE|NOSIZE|NOACTIVATE
+
+    _hwnd := hwnd
+    ctrl.OnEvent("Click", (*) => _BandeauActivate(_hwnd))
+
+    g_bandeaux[hwnd] := b
+}
+
+; Destroys the bandeau GUI for a window.
+_HideBandeau(hwnd) {
+    global g_bandeaux
+    if g_bandeaux.Has(hwnd) {
+        g_bandeaux[hwnd].Destroy()
+        g_bandeaux.Delete(hwnd)
+    }
+}
+
+; Called when the user clicks a bandeau — focuses the real window
+; and repositions the strip around it.
+_BandeauActivate(hwnd) {
+    global g_workspaces
+    try curMon := GetWindowMonitor(hwnd)
+    catch {
+        return
+    }
+    if !g_workspaces.Has(curMon)
+        return
+    ws := g_workspaces[curMon]
+    wsIdx := 0
+    for idx, h in ws {
+        if h = hwnd {
+            wsIdx := idx
+            break
+        }
+    }
+    if wsIdx = 0
+        return
+    if WinGetMinMax("ahk_id " hwnd) = -1
+        WinRestore("ahk_id " hwnd)
+    WinActivate("ahk_id " hwnd)
+    GetMonitorWorkArea(hwnd, &monLeft, &monTop, &monRight, &monBottom)
+    RepositionStrip(ws, wsIdx, monLeft, monTop, monRight - monLeft, monBottom - monTop)
+}
+
+
+; Lays out the strip in one of two modes depending on the focused window's fraction:
+;   • fraction = 1.0 (default) — bandeau mode:
+;       focused window fills monW minus one BANDEAU_W slot per other window;
+;       non-focused windows become thin labeled sidebars.
+;   • fraction < 1.0 — split mode:
+;       focused gets its fraction, others share the rest equally (no bandeaux).
 RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
-    global g_windowWidth
+    global g_windowWidth, BANDEAU_W, BANDEAU_GAP
 
     n := ws.Length
     if n = 0
         return
+
+    _HideBandeau(ws[targetIdx])
 
     if n = 1 {
         _AnimStart(ws[1], monLeft, monTop, monW, monH)
         return
     }
 
-    focusFrac := g_windowWidth.Has(ws[targetIdx]) ? g_windowWidth[ws[targetIdx]] : 0.5
-    focusW    := Round(focusFrac * monW)
-    focusW    := Min(focusW, monW - (n - 1))   ; every other window gets ≥ 1 px
-    otherW    := (monW - focusW) // (n - 1)
+    focusFrac := g_windowWidth.Has(ws[targetIdx]) ? g_windowWidth[ws[targetIdx]] : 1.0
 
-    x := monLeft
-    for i, hwnd in ws {
-        if i = n                 ; last window absorbs rounding remainder
-            w := monLeft + monW - x
-        else if i = targetIdx
-            w := focusW
-        else
-            w := otherW
-        _AnimStart(hwnd, x, monTop, w, monH)
-        x += w
+    if focusFrac >= 1.0 {
+        ; ── Bandeau mode ──────────────────────────────────────────
+        ; Each bandeau slot = BANDEAU_W + BANDEAU_GAP; gap sits to the right,
+        ; creating separation between all adjacent elements.
+        step   := BANDEAU_W + BANDEAU_GAP
+        nLeft  := targetIdx - 1
+        nRight := n - targetIdx
+        focusX := monLeft + nLeft * step
+        focusW := monW - (nLeft + nRight) * step
+
+        _AnimStart(ws[targetIdx], focusX, monTop, focusW, monH)
+
+        colors := ["0D0D1A", "181828"]
+        x := monLeft
+        loop nLeft {
+            _ShowBandeau(ws[A_Index], x, monTop, monH, colors[Mod(A_Index, 2) + 1])
+            x += step
+        }
+        x := focusX + focusW + BANDEAU_GAP
+        loop nRight {
+            _ShowBandeau(ws[targetIdx + A_Index], x, monTop, monH, colors[Mod(A_Index, 2) + 1])
+            x += step
+        }
+    } else {
+        ; ── Split mode ────────────────────────────────────────────
+        ; Destroy any bandeaux — all windows are visible as real tiles
+        for i, hwnd in ws
+            _HideBandeau(hwnd)
+
+        focusW := Round(focusFrac * monW)
+        focusW := Min(focusW, monW - (n - 1))
+        otherW := (monW - focusW) // (n - 1)
+
+        x := monLeft
+        for i, hwnd in ws {
+            if i = n
+                w := monLeft + monW - x
+            else if i = targetIdx
+                w := focusW
+            else
+                w := otherW
+            _AnimStart(hwnd, x, monTop, w, monH)
+            x += w
+        }
     }
 }
 
