@@ -4,7 +4,8 @@
 ;  hyprlent — Hyprland-like window management for Windows
 ; ─────────────────────────────────────────────────────────────────
 ;
-;  Ergo-L nav keys :  R=left  I=right  D=up  T=down
+;  Hotkeys use scan codes (physical key positions, layout-independent)
+;  Ergo-L → QWERTY equivalent :  R=J  I=L  D=I  T=K
 ;
 ;  Directional focus + resize   (Win+Shift)
 ;    Win+Shift+R/I  →  scroll left/right (niri-style: target fills monitor, others slide off)
@@ -15,15 +16,15 @@
 ;    Win+Ctrl+I         →  move active window one slot right in the strip
 ; ─────────────────────────────────────────────────────────────────
 
-; ── Focus ────────────────────────────────────────────────────────
-#+r:: FocusDirection("left")
-#+i:: FocusDirection("right")
-#+d:: ResizeWindow("grow")
-#+t:: ResizeWindow("shrink")
+; ── Focus / resize ───────────────────────────────────────────────
+#+SC024:: FocusDirection("left")    ; Ergo-L R  (QWERTY J)
+#+SC026:: FocusDirection("right")   ; Ergo-L I  (QWERTY L)
+#+SC017:: ResizeWindow("grow")      ; Ergo-L D  (QWERTY I)
+#+SC025:: ResizeWindow("shrink")    ; Ergo-L T  (QWERTY K)
 
 ; ── Reorder ──────────────────────────────────────────────────────
-^#r:: SwapWindow("left")
-^#i:: SwapWindow("right")
+^#SC024:: SwapWindow("left")        ; Ergo-L R  (QWERTY J)
+^#SC026:: SwapWindow("right")       ; Ergo-L I  (QWERTY L)
 
 
 ; ── Helpers ───────────────────────────────────────────────────────
