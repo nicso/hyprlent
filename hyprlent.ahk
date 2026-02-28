@@ -77,8 +77,9 @@ global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-ri
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
 global g_bandeaux     := Map()   ; HWND (Ptr)     → Gui (thin sidebar overlay)
-global BANDEAU_W      := 28      ; px — width of each sidebar bandeau
-global BANDEAU_GAP    := 8       ; px — gap between bandeaux and focused window
+global BANDEAU_W        := 28    ; px — width of each sidebar bandeau
+global BANDEAU_GAP      := 8     ; px — gap between bandeaux and focused window
+global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
 
 ; ── Animation engine ──────────────────────────────────────────────
 ; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
@@ -92,6 +93,11 @@ _Ease(t) => t < 0.5 ? 4*t*t*t : 1 - (-2*t+2)**3/2
 ; Calling again mid-flight updates the target immediately (interrupt-safe).
 _AnimStart(hwnd, x2, y2, w2, h2) {
     global g_anims, ANIM_DUR
+    ; A maximised window ignores SetWindowPos — restore it first.
+    try {
+        if WinGetMinMax("ahk_id " hwnd) = 1
+            WinRestore("ahk_id " hwnd)
+    }
     if g_anims.Has(hwnd) {
         ; already moving — start from current position to avoid jump
         a := g_anims[hwnd]
@@ -314,6 +320,10 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
 
     _HideBandeau(hwnd)   ; destroy stale instance before recreating
 
+    try {
+        if WinGetMinMax("ahk_id " hwnd) = 1
+            WinRestore("ahk_id " hwnd)
+    }
     try WinMove(x - 32768, monTop, BANDEAU_W, monH, "ahk_id " hwnd)
 
     vertical := ""
@@ -425,24 +435,55 @@ RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
         }
     } else {
         ; ── Split mode ────────────────────────────────────────────
-        ; Destroy any bandeaux — all windows are visible as real tiles
-        for i, hwnd in ws
-            _HideBandeau(hwnd)
+        ; At most MAX_SPLIT_TILES consecutive windows are shown as real tiles,
+        ; centred on the focused window. The rest become bandeaux.
+        global MAX_SPLIT_TILES
+        step := BANDEAU_W + BANDEAU_GAP
 
+        ; Compute tile range [tileL, tileR], centred on targetIdx
+        tileL := Max(1, targetIdx - (MAX_SPLIT_TILES - 1) // 2)
+        tileR := Min(n, tileL + MAX_SPLIT_TILES - 1)
+        tileL := Max(1, tileR - MAX_SPLIT_TILES + 1)   ; re-clamp if tileR hit boundary
+        nTiles  := tileR - tileL + 1
+        nBLeft  := tileL - 1
+        nBRight := n - tileR
+
+        ; Tile area — same positioning formula as bandeau mode
+        tileAreaX := monLeft + nBLeft * step
+        tileAreaW := monW - (nBLeft + nBRight) * step
+
+        ; Focused window gets its fraction of monW, clamped to tile area
         focusW := Round(focusFrac * monW)
-        focusW := Min(focusW, monW - (n - 1))
-        otherW := (monW - focusW) // (n - 1)
+        focusW := Min(focusW, tileAreaW - (nTiles - 1))
+        otherW := nTiles > 1 ? (tileAreaW - focusW) // (nTiles - 1) : 0
 
+        colors := ["0D0D1A", "181828"]
+
+        ; Left bandeaux
         x := monLeft
-        for i, hwnd in ws {
-            if i = n
-                w := monLeft + monW - x
-            else if i = targetIdx
-                w := focusW
-            else
-                w := otherW
+        loop nBLeft {
+            _ShowBandeau(ws[A_Index], x, monTop, monH, colors[Mod(A_Index, 2) + 1])
+            x += step
+        }
+
+        ; Visible tiles
+        x := tileAreaX
+        loop nTiles {
+            i    := tileL + A_Index - 1
+            hwnd := ws[i]
+            _HideBandeau(hwnd)
+            w := (A_Index = nTiles)  ? tileAreaX + tileAreaW - x
+               : (i = targetIdx)     ? focusW
+               :                       otherW
             _AnimStart(hwnd, x, monTop, w, monH)
             x += w
+        }
+
+        ; Right bandeaux
+        x := tileAreaX + tileAreaW + BANDEAU_GAP
+        loop nBRight {
+            _ShowBandeau(ws[tileR + A_Index], x, monTop, monH, colors[Mod(A_Index, 2) + 1])
+            x += step
         }
     }
 }
@@ -589,3 +630,65 @@ try {
     SetBorderColor(_initHwnd, BORDER_ACTIVE)
     g_prevHwnd := _initHwnd
 }
+
+; ── Initial window discovery ───────────────────────────────────────
+; Enumerate all valid windows, group them by monitor (sorted left→right),
+; register ownership, then lay out each monitor's strip immediately.
+_InitWorkspaces() {
+    global g_workspaces, g_windowMonitor
+
+    ; Collect windows per monitor
+    monWins := Map()
+    for hwnd in WinGetList() {
+        try {
+            if !IsValidTarget(hwnd)
+                continue
+            WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+            hMon := GetWindowMonitor(hwnd)
+        } catch {
+            continue
+        }
+        if !monWins.Has(hMon)
+            monWins[hMon] := []
+        monWins[hMon].Push({hwnd: hwnd, midX: wx + ww / 2})
+    }
+
+    ; Sort each monitor's windows by centre X and register ownership
+    for hMon, wins in monWins {
+        loop wins.Length - 1 {
+            i := A_Index
+            loop wins.Length - i {
+                j := i + A_Index - 1
+                if wins[j].midX > wins[j+1].midX {
+                    tmp := wins[j], wins[j] := wins[j+1], wins[j+1] := tmp
+                }
+            }
+        }
+        ws := []
+        for entry in wins {
+            ws.Push(entry.hwnd)
+            g_windowMonitor[entry.hwnd] := hMon
+        }
+        g_workspaces[hMon] := ws
+    }
+
+    ; Reposition each monitor around its active (or first) window
+    activeHwnd := 0
+    try activeHwnd := WinGetID("A")
+
+    for hMon, ws in g_workspaces {
+        if ws.Length = 0
+            continue
+        targetIdx := 1
+        for idx, hwnd in ws {
+            if hwnd = activeHwnd {
+                targetIdx := idx
+                break
+            }
+        }
+        GetMonitorWorkArea(ws[1], &mL, &mT, &mR, &mB)
+        RepositionStrip(ws, targetIdx, mL, mT, mR - mL, mB - mT)
+    }
+}
+
+_InitWorkspaces()
