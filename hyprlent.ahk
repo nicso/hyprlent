@@ -82,8 +82,10 @@ GetWindowMonitor(hwnd) {
 global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-right
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
-global g_bandeaux     := Map()   ; HWND (Ptr)     → Gui (thin sidebar overlay)
-global g_bitmaps      := Map()   ; HWND (Ptr)     → HBITMAP rendered for that bandeau
+global g_bandeaux      := Map()   ; HWND (Ptr)     → Gui (thin sidebar overlay)
+global g_bandeauPics   := Map()   ; HWND (Ptr)     → GuiCtrl (Pic inside that Gui)
+global g_bandeauTitles := Map()   ; HWND (Ptr)     → last title rendered (bitmap cache key)
+global g_bitmaps       := Map()   ; HWND (Ptr)     → HBITMAP rendered for that bandeau
 global BANDEAU_W        := 40    ; px — width of each sidebar bandeau
 global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused window
 global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
@@ -118,6 +120,16 @@ _AnimStart(hwnd, x2, y2, w2, h2) {
         try WinGetPos(&x1, &y1, &w1, &h1, "ahk_id " hwnd)
         catch
             return
+        ; Window was off-screen (bandeau mode, moved to x-32768).
+        ; Apply the target position immediately — no animation needed since there
+        ; is no visible on-screen starting position to animate from.
+        ; Waiting for the first _AnimTick (16 ms) causes a perceptible lag.
+        if x1 < -1000 {
+            static SWP := 0x4014   ; NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
+            DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                "Int", x2, "Int", y2, "Int", w2, "Int", h2, "UInt", SWP)
+            return
+        }
     }
     g_anims[hwnd] := {x1:x1, y1:y1, w1:w1, h1:h1,
                       x2:x2, y2:y2, w2:w2, h2:h2,
@@ -400,21 +412,54 @@ _BandeauBitmap(primary, secondary, w, h, bgColorHex, textColorHex) {
     return hBitmap
 }
 
-; Creates (or replaces) the thin sidebar GUI for a non-focused window.
+; Creates (or repositions) the thin sidebar GUI for a non-focused window.
+; On subsequent calls the Gui is reused: the position is updated synchronously
+; and the GDI bitmap is only re-rendered when the window title has changed.
 _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
-    global g_bandeaux, g_bitmaps, BANDEAU_W
+    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, BANDEAU_W
 
     title := ""
     try title := WinGetTitle("ahk_id " hwnd)
 
-    _HideBandeau(hwnd)   ; destroy stale instance before recreating
-
+    ; Move the real window off-screen (harmless if already there).
     try {
         if WinGetMinMax("ahk_id " hwnd) = 1
             WinRestore("ahk_id " hwnd)
     }
     try WinMove(x - 32768, monTop, BANDEAU_W, monH, "ahk_id " hwnd)
 
+    if g_bandeaux.Has(hwnd) {
+        ; ── Reuse existing Gui ────────────────────────────────────────
+        b := g_bandeaux[hwnd]
+
+        ; Reposition synchronously — SetWindowPos without SWP_ASYNCWINDOWPOS
+        ; so same-thread AHK Guis move immediately (ASYNC defers to next pump).
+        ; SWP_NOACTIVATE(0x10) | SWP_NOZORDER(0x04)
+        DllCall("SetWindowPos", "Ptr", b.Hwnd, "Ptr", 0,
+            "Int", x, "Int", monTop, "Int", BANDEAU_W, "Int", monH, "UInt", 0x14)
+
+        ; Re-render bitmap only when the title has changed.
+        if !g_bandeauTitles.Has(hwnd) || g_bandeauTitles[hwnd] != title {
+            primary   := RegExReplace(title, "^.* - ", "")
+            secondary := primary != title ? SubStr(title, 1, StrLen(title) - StrLen(primary) - 3) : ""
+            hBitmap   := _BandeauBitmap(primary, secondary, BANDEAU_W, monH, bgColor, "C8C8D4")
+            oldBitmap := g_bitmaps.Has(hwnd) ? g_bitmaps[hwnd] : 0
+            ; Update the Pic control via its Value property (AHK v2 native).
+            ; If the update succeeds, swap bitmaps; on failure keep the old one.
+            try {
+                g_bandeauPics[hwnd].Value := "HBITMAP:*" hBitmap
+                g_bitmaps[hwnd]        := hBitmap
+                g_bandeauTitles[hwnd]  := title
+                if oldBitmap
+                    DllCall("DeleteObject", "Ptr", oldBitmap)
+            } catch {
+                DllCall("DeleteObject", "Ptr", hBitmap)   ; new bitmap unused
+            }
+        }
+        return
+    }
+
+    ; ── First time: create the Gui ────────────────────────────────────
     b := Gui("+AlwaysOnTop -Caption -Border +ToolWindow")
     b.MarginX := 0
     b.MarginY := 0
@@ -425,42 +470,42 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
 
     hBitmap := _BandeauBitmap(primary, secondary, BANDEAU_W, monH, bgColor, "C8C8D4")
     ctrl    := b.Add("Pic", "x0 y0 w" BANDEAU_W " h" monH, "HBITMAP:*" hBitmap)
-    g_bitmaps[hwnd] := hBitmap
+    g_bitmaps[hwnd]        := hBitmap
+    g_bandeauTitles[hwnd]  := title
 
     b.Show("x" x " y" monTop " w" BANDEAU_W " h" monH " NoActivate")
 
     ; Hard-clip the window to its exact pixel bounds.
     ; Windows 11 DWM silently extends the non-client frame beyond the declared size,
     ; causing the rightmost bandeau to bleed onto the adjacent monitor.
-    ; SetWindowRgn enforces a strict clip region — no pixel renders outside it.
-    ; (SetWindowRgn takes ownership of the region; do not DeleteObject it.)
     hRgn := DllCall("CreateRectRgn", "Int", 0, "Int", 0, "Int", BANDEAU_W, "Int", monH, "Ptr")
     DllCall("SetWindowRgn", "Ptr", b.Hwnd, "Ptr", hRgn, "Int", 1)
 
-    ; Disable DWM shadow — without this the shadow bleeds past the monitor edge
-    ; onto the adjacent screen.  DWMWA_NCRENDERING_POLICY=2, DWMNCRP_DISABLED=2.
+    ; Disable DWM shadow.
     DllCall("Dwmapi\DwmSetWindowAttribute",
         "Ptr", b.Hwnd, "UInt", 2, "Int*", 2, "UInt", 4)
 
-    ; Place the bandeau below the taskbar in z-order so the taskbar stays on top.
-    ; Both are WS_EX_TOPMOST; SetWindowPos controls their relative stacking.
+    ; Place below taskbar in z-order.
     hTaskbar := DllCall("FindWindow", "Str", "Shell_TrayWnd", "Ptr", 0, "Ptr")
     if hTaskbar
         DllCall("SetWindowPos", "Ptr", b.Hwnd, "Ptr", hTaskbar,
-            "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13) ; SWP_NOMOVE|NOSIZE|NOACTIVATE
+            "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
 
     _hwnd := hwnd
     ctrl.OnEvent("Click", (*) => _BandeauActivate(_hwnd))
 
-    g_bandeaux[hwnd] := b
+    g_bandeaux[hwnd]     := b
+    g_bandeauPics[hwnd]  := ctrl
 }
 
 ; Destroys the bandeau GUI and its GDI bitmap for a window.
 _HideBandeau(hwnd) {
-    global g_bandeaux, g_bitmaps
+    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps
     if g_bandeaux.Has(hwnd) {
         g_bandeaux[hwnd].Destroy()
         g_bandeaux.Delete(hwnd)
+        g_bandeauPics.Delete(hwnd)
+        g_bandeauTitles.Delete(hwnd)
     }
     if g_bitmaps.Has(hwnd) {
         DllCall("DeleteObject", "Ptr", g_bitmaps[hwnd])
