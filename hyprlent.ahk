@@ -85,6 +85,32 @@ GetWindowMonitor(hwnd) {
     return DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 2, "Ptr")
 }
 
+; Resolves the strip context for hwnd: workspace array, 1-based index, monitor,
+; and monitor work area (width/height, not raw right/bottom).
+; Returns false if hwnd has no workspace or is not in the strip.
+_GetContext(hwnd, &ws, &wsIdx, &curMon, &monLeft, &monTop, &monW, &monH) {
+    global g_workspaces
+    curMon := GetWindowMonitor(hwnd)
+    if !g_workspaces.Has(curMon)
+        return false
+    ws := g_workspaces[curMon]
+    wsIdx := 0
+    for idx, h in ws {
+        if h = hwnd {
+            wsIdx := idx
+            break
+        }
+    }
+    if wsIdx = 0
+        return false
+    GetMonitorWorkArea(hwnd, &mL, &mT, &mR, &mB)
+    monLeft := mL
+    monTop  := mT
+    monW    := mR - mL
+    monH    := mB - mT
+    return true
+}
+
 global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-right
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
@@ -185,12 +211,7 @@ FocusDirection(dir) {
         return
     }
 
-    curMon := GetWindowMonitor(curHwnd)
-
-    ; ── Get monitor work area ─────────────────────────────────────
-    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
-    monW := monRight  - monLeft
-    monH := monBottom - monTop
+    curMon := GetWindowMonitor(curHwnd)   ; needed early for prune/discover
 
     ; ── Prune closed/invalid windows from all workspaces ─────────
     ; We track logical ownership in g_windowMonitor so we never rely on
@@ -258,18 +279,8 @@ FocusDirection(dir) {
         g_windowMonitor[curHwnd] := curMon
     }
 
-    ws := g_workspaces[curMon]
-
     ; ── Navigate ─────────────────────────────────────────────────
-    curIdx := 0
-    for idx, hwnd in ws {
-        if hwnd = curHwnd {
-            curIdx := idx
-            break
-        }
-    }
-
-    if curIdx = 0
+    if !_GetContext(curHwnd, &ws, &curIdx, &curMon, &monLeft, &monTop, &monW, &monH)
         return
 
     targetIdx := (dir = "left") ? curIdx - 1 : curIdx + 1
@@ -316,54 +327,26 @@ ResizeWindow(dir) {
 
     ; Already at minimum while shrinking — minimize the window and clean up
     if dir = "shrink" && newStepIdx = stepIdx {
-        curMon := GetWindowMonitor(curHwnd)
-        if !g_workspaces.Has(curMon)
+        if !_GetContext(curHwnd, &ws, &wsIdx, &curMon, &monLeft, &monTop, &monW, &monH)
             return
-        ws := g_workspaces[curMon]
-        wsIdx := 0
-        for idx, hwnd in ws {
-            if hwnd = curHwnd {
-                wsIdx := idx
-                break
-            }
-        }
         WinMinimize("ahk_id " curHwnd)
         _HideBandeau(curHwnd)
-        if wsIdx > 0
-            ws.RemoveAt(wsIdx)
+        ws.RemoveAt(wsIdx)
         g_windowMonitor.Delete(curHwnd)
         if g_windowWidth.Has(curHwnd)
             g_windowWidth.Delete(curHwnd)
         if ws.Length = 0
             return
-        GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
-        newIdx  := Min(wsIdx, ws.Length)
-        newHwnd := ws[newIdx]
-        WinActivate("ahk_id " newHwnd)
-        RepositionStrip(ws, newIdx, curMon, monLeft, monTop, monRight - monLeft, monBottom - monTop)
+        newIdx := Min(wsIdx, ws.Length)
+        WinActivate("ahk_id " ws[newIdx])
+        RepositionStrip(ws, newIdx, curMon, monLeft, monTop, monW, monH)
         return
     }
 
     g_windowWidth[curHwnd] := steps[newStepIdx]
 
-    curMon := GetWindowMonitor(curHwnd)
-    if !g_workspaces.Has(curMon)
+    if !_GetContext(curHwnd, &ws, &wsIdx, &curMon, &monLeft, &monTop, &monW, &monH)
         return
-
-    ws := g_workspaces[curMon]
-    wsIdx := 0
-    for idx, hwnd in ws {
-        if hwnd = curHwnd {
-            wsIdx := idx
-            break
-        }
-    }
-    if wsIdx = 0
-        return
-
-    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
-    monW := monRight - monLeft
-    monH := monBottom - monTop
 
     RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monW, monH)
 }
@@ -381,27 +364,14 @@ SetTileCount(n) {
         return
     }
 
-    curMon := GetWindowMonitor(curHwnd)
-    if !g_workspaces.Has(curMon)
-        return
-
-    ws := g_workspaces[curMon]
-    wsIdx := 0
-    for idx, hwnd in ws {
-        if hwnd = curHwnd {
-            wsIdx := idx
-            break
-        }
-    }
-    if wsIdx = 0
+    if !_GetContext(curHwnd, &ws, &wsIdx, &curMon, &monLeft, &monTop, &monW, &monH)
         return
 
     ; Reset viewport so the new count re-centres on the current window
     if g_viewportStart.Has(curMon)
         g_viewportStart.Delete(curMon)
 
-    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
-    RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monRight - monLeft, monBottom - monTop)
+    RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monW, monH)
 }
 
 
@@ -774,20 +744,7 @@ SwapWindow(dir) {
         return
     }
 
-    curMon := GetWindowMonitor(curHwnd)
-    if !g_workspaces.Has(curMon)
-        return
-
-    ws := g_workspaces[curMon]
-
-    curIdx := 0
-    for idx, hwnd in ws {
-        if hwnd = curHwnd {
-            curIdx := idx
-            break
-        }
-    }
-    if curIdx = 0
+    if !_GetContext(curHwnd, &ws, &curIdx, &curMon, &monLeft, &monTop, &monW, &monH)
         return
 
     swapIdx := (dir = "left") ? curIdx - 1 : curIdx + 1
@@ -798,10 +755,6 @@ SwapWindow(dir) {
     ws[curIdx]    := ws[swapIdx]
     ws[swapIdx]   := tmp
     g_workspaces[curMon] := ws
-
-    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
-    monW := monRight - monLeft
-    monH := monBottom - monTop
 
     ; curHwnd has moved to swapIdx — reposition with it still as focus
     RepositionStrip(ws, swapIdx, curMon, monLeft, monTop, monW, monH)
