@@ -293,7 +293,7 @@ FocusDirection(dir) {
 ; and immediately repositions the strip.
 ; dir ∈ { "grow", "shrink" }
 ResizeWindow(dir) {
-    global g_workspaces, g_windowWidth
+    global g_workspaces, g_windowWidth, g_windowMonitor
 
     try {
         curHwnd := WinGetID("A")
@@ -313,6 +313,37 @@ ResizeWindow(dir) {
     }
 
     newStepIdx := Max(1, Min(steps.Length, stepIdx + (dir = "grow" ? 1 : -1)))
+
+    ; Already at minimum while shrinking — minimize the window and clean up
+    if dir = "shrink" && newStepIdx = stepIdx {
+        curMon := GetWindowMonitor(curHwnd)
+        if !g_workspaces.Has(curMon)
+            return
+        ws := g_workspaces[curMon]
+        wsIdx := 0
+        for idx, hwnd in ws {
+            if hwnd = curHwnd {
+                wsIdx := idx
+                break
+            }
+        }
+        WinMinimize("ahk_id " curHwnd)
+        _HideBandeau(curHwnd)
+        if wsIdx > 0
+            ws.RemoveAt(wsIdx)
+        g_windowMonitor.Delete(curHwnd)
+        if g_windowWidth.Has(curHwnd)
+            g_windowWidth.Delete(curHwnd)
+        if ws.Length = 0
+            return
+        GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
+        newIdx  := Min(wsIdx, ws.Length)
+        newHwnd := ws[newIdx]
+        WinActivate("ahk_id " newHwnd)
+        RepositionStrip(ws, newIdx, curMon, monLeft, monTop, monRight - monLeft, monBottom - monTop)
+        return
+    }
+
     g_windowWidth[curHwnd] := steps[newStepIdx]
 
     curMon := GetWindowMonitor(curHwnd)
