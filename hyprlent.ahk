@@ -28,6 +28,12 @@
 ^#SC024:: SwapWindow("left")        ; Ergo-L R  (QWERTY J)
 ^#SC026:: SwapWindow("right")       ; Ergo-L I  (QWERTY L)
 
+; ── Tile count ────────────────────────────────────────────────────
+#+SC002:: SetTileCount(1)   ; Win+Shift+1
+#+SC003:: SetTileCount(2)   ; Win+Shift+2
+#+SC004:: SetTileCount(3)   ; Win+Shift+3
+#+SC005:: SetTileCount(4)   ; Win+Shift+4
+
 ; ── Window management ─────────────────────────────────────────────
 #+SC010:: {                          ; Win+Shift+Q — close active window
     Send("{LWin up}{RWin up}{LShift up}{RShift up}!{F4}")
@@ -329,6 +335,42 @@ ResizeWindow(dir) {
     monH := monBottom - monTop
 
     RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monW, monH)
+}
+
+
+; Sets the number of visible split tiles and immediately repositions the strip.
+SetTileCount(n) {
+    global g_workspaces, g_viewportStart, MAX_SPLIT_TILES
+
+    MAX_SPLIT_TILES := n
+
+    try {
+        curHwnd := WinGetID("A")
+    } catch {
+        return
+    }
+
+    curMon := GetWindowMonitor(curHwnd)
+    if !g_workspaces.Has(curMon)
+        return
+
+    ws := g_workspaces[curMon]
+    wsIdx := 0
+    for idx, hwnd in ws {
+        if hwnd = curHwnd {
+            wsIdx := idx
+            break
+        }
+    }
+    if wsIdx = 0
+        return
+
+    ; Reset viewport so the new count re-centres on the current window
+    if g_viewportStart.Has(curMon)
+        g_viewportStart.Delete(curMon)
+
+    GetMonitorWorkArea(curHwnd, &monLeft, &monTop, &monRight, &monBottom)
+    RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monRight - monLeft, monBottom - monTop)
 }
 
 
