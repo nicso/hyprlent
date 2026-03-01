@@ -123,6 +123,8 @@ global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused windo
 global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
 global SPLIT_FRAC_DEFAULT := 0.60 ; default focused-width fraction for windows that haven't been resized
 global g_viewportStart  := Map() ; HMONITOR → HWND of the leftmost visible tile
+global g_hooks  := []            ; HWINEVENTHOOK handles (for cleanup on exit)
+global g_hookCb := 0             ; CallbackCreate pointer (for cleanup on exit)
 
 ; ── Animation engine ──────────────────────────────────────────────
 ; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
@@ -204,6 +206,7 @@ _AnimTick() {
 ; New windows are appended to the right of the strip.  No wrap at edges.
 ; dir ∈ { "left", "right" }
 FocusDirection(dir) {
+    global g_workspaces, g_windowMonitor, g_windowWidth
 
     try {
         curHwnd := WinGetID("A")
@@ -211,72 +214,32 @@ FocusDirection(dir) {
         return
     }
 
-    curMon := GetWindowMonitor(curHwnd)   ; needed early for prune/discover
-
-    ; ── Prune closed/invalid windows from all workspaces ─────────
-    ; We track logical ownership in g_windowMonitor so we never rely on
-    ; MonitorFromWindow for windows we have already repositioned off-screen.
+    ; ── Lightweight prune ─────────────────────────────────────────
+    ; WinEventHooks handle the common cases; WinExist catches anything that
+    ; slips through (1 call/window vs 4 with the old IsValidTarget approach).
     for mon, ws in g_workspaces {
         pruned := []
         for hwnd in ws {
-            try {
-                if IsValidTarget(hwnd) {
-                    pruned.Push(hwnd)
-                    continue
-                }
-            } catch {
+            if WinExist("ahk_id " hwnd)
+                pruned.Push(hwnd)
+            else {
+                if g_windowMonitor.Has(hwnd)
+                    g_windowMonitor.Delete(hwnd)
+                if g_windowWidth.Has(hwnd)
+                    g_windowWidth.Delete(hwnd)
+                _HideBandeau(hwnd)
             }
-            ; window gone or invalid — release ownership and destroy its bandeau
-            if g_windowMonitor.Has(hwnd)
-                g_windowMonitor.Delete(hwnd)
-            _HideBandeau(hwnd)
         }
         g_workspaces[mon] := pruned
     }
 
-    if !g_workspaces.Has(curMon)
-        g_workspaces[curMon] := []
-
-    ; ── Discover new windows on curMon not yet owned ─────────────
-    newWindows := []
-    for hwnd in WinGetList() {
-        try {
-            if g_windowMonitor.Has(hwnd)
-                continue            ; already owned — skip expensive checks
-            if !IsValidTarget(hwnd)
-                continue
-            if GetWindowMonitor(hwnd) != curMon
-                continue
-            WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
-        } catch {
-            continue
-        }
-        newWindows.Push({hwnd: hwnd, midX: wx + ww / 2})
-    }
-
-    ; Sort new windows by centre X ascending (insertion sort)
-    loop newWindows.Length - 1 {
-        i := A_Index
-        loop newWindows.Length - i {
-            j := i + A_Index - 1
-            if newWindows[j].midX > newWindows[j + 1].midX {
-                tmp             := newWindows[j]
-                newWindows[j]   := newWindows[j + 1]
-                newWindows[j+1] := tmp
-            }
-        }
-    }
-
-    ; Append new windows to the right and register ownership
-    for entry in newWindows {
-        g_workspaces[curMon].Push(entry.hwnd)
-        g_windowMonitor[entry.hwnd] := curMon
-    }
-
-    ; Edge-case guard: ensure the active window is owned by curMon
+    ; Edge-case guard: active window not yet registered (hook hasn't fired yet)
     if !g_windowMonitor.Has(curHwnd) {
-        g_workspaces[curMon].Push(curHwnd)
-        g_windowMonitor[curHwnd] := curMon
+        hMon := GetWindowMonitor(curHwnd)
+        if !g_workspaces.Has(hMon)
+            g_workspaces[hMon] := []
+        g_workspaces[hMon].Push(curHwnd)
+        g_windowMonitor[curHwnd] := hMon
     }
 
     ; ── Navigate ─────────────────────────────────────────────────
@@ -842,6 +805,95 @@ try {
     g_prevHwnd := _initHwnd
 }
 
+; ── WinEventHook — reactive window lifecycle tracking ──────────────────────────
+
+; Registers hooks so FocusDirection no longer needs WinGetList discovery.
+_SetupEventHooks() {
+    global g_hooks, g_hookCb
+    g_hookCb := CallbackCreate(_WinEventProc,, 7)
+    pCb   := g_hookCb
+    flags := 0x0002   ; WINEVENT_SKIPOWNPROCESS
+    ; EVENT_SYSTEM_FOREGROUND (0x0003) — window gained foreground → discover
+    g_hooks.Push(DllCall("SetWinEventHook",
+        "UInt", 0x0003, "UInt", 0x0003, "Ptr", 0, "Ptr", pCb,
+        "UInt", 0, "UInt", 0, "UInt", flags, "Ptr"))
+    ; EVENT_OBJECT_DESTROY (0x8001) — window destroyed → prune
+    g_hooks.Push(DllCall("SetWinEventHook",
+        "UInt", 0x8001, "UInt", 0x8001, "Ptr", 0, "Ptr", pCb,
+        "UInt", 0, "UInt", 0, "UInt", flags, "Ptr"))
+    ; EVENT_SYSTEM_MINIMIZESTART/END (0x0016–0x0017) — minimize ↔ restore
+    g_hooks.Push(DllCall("SetWinEventHook",
+        "UInt", 0x0016, "UInt", 0x0017, "Ptr", 0, "Ptr", pCb,
+        "UInt", 0, "UInt", 0, "UInt", flags, "Ptr"))
+}
+
+_WinEventProc(hHook, event, hwnd, idObject, idChild, idEventThread, dwmsEventTime) {
+    if !hwnd
+        return
+    if event = 0x0003                       ; EVENT_SYSTEM_FOREGROUND
+        _OnWindowForeground(hwnd)
+    else if event = 0x8001 && idObject = 0  ; EVENT_OBJECT_DESTROY (window itself)
+        _OnWindowDestroyed(hwnd)
+    else if event = 0x0016                  ; EVENT_SYSTEM_MINIMIZESTART
+        _OnWindowDestroyed(hwnd)
+    else if event = 0x0017                  ; EVENT_SYSTEM_MINIMIZEEND
+        _OnWindowForeground(hwnd)
+}
+
+; Called when a window gains foreground: add to strip if not yet tracked.
+_OnWindowForeground(hwnd) {
+    global g_workspaces, g_windowMonitor
+    if g_windowMonitor.Has(hwnd)
+        return
+    try {
+        if !IsValidTarget(hwnd)
+            return
+        hMon := GetWindowMonitor(hwnd)
+    } catch {
+        return
+    }
+    if !g_workspaces.Has(hMon)
+        g_workspaces[hMon] := []
+    g_workspaces[hMon].Push(hwnd)
+    g_windowMonitor[hwnd] := hMon
+}
+
+; Called when a window is destroyed or minimized: remove from strip and reposition.
+_OnWindowDestroyed(hwnd) {
+    global g_workspaces, g_windowMonitor, g_windowWidth
+    if !g_windowMonitor.Has(hwnd)
+        return
+    hMon := g_windowMonitor[hwnd]
+    g_windowMonitor.Delete(hwnd)
+    if g_windowWidth.Has(hwnd)
+        g_windowWidth.Delete(hwnd)
+    _HideBandeau(hwnd)
+    if g_workspaces.Has(hMon) {
+        ws := g_workspaces[hMon]
+        for idx, h in ws {
+            if h = hwnd {
+                ws.RemoveAt(idx)
+                break
+            }
+        }
+    }
+    ; Reposition the strip immediately so the layout stays correct
+    try
+        activeHwnd := WinGetID("A")
+    catch
+        return
+    if _GetContext(activeHwnd, &ws, &wsIdx, &curMon, &mL, &mT, &mW, &mH)
+        RepositionStrip(ws, wsIdx, curMon, mL, mT, mW, mH)
+}
+
+_CleanupHooks(*) {
+    global g_hooks, g_hookCb
+    for h in g_hooks
+        DllCall("UnhookWinEvent", "Ptr", h)
+    if g_hookCb
+        CallbackFree(g_hookCb)
+}
+
 ; ── Initial window discovery ───────────────────────────────────────
 ; Enumerate all valid windows, group them by monitor (sorted left→right),
 ; register ownership, then lay out each monitor's strip immediately.
@@ -903,3 +955,5 @@ _InitWorkspaces() {
 }
 
 _InitWorkspaces()
+_SetupEventHooks()
+OnExit(_CleanupHooks)
