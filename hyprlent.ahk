@@ -15,13 +15,13 @@
 ;    Win+Shift+T    →  shrink focused window  (bandeau → ⅔ → ½ → ⅓ → minimise)
 ;    Win+Shift+1–4  →  set number of visible split tiles
 ;
-;  Monitor focus       (Win+Shift+Ctrl)
-;    Win+Shift+Ctrl+R/I →  move focus to the monitor on the left / right
-;    Win+Shift+Ctrl+D/T →  move focus to the monitor above / below
+;  Monitor focus       (Win+Alt)
+;    Win+Alt+R/I    →  move focus to the monitor on the left / right
+;    Win+Alt+D/T    →  move focus to the monitor above / below
 ;
-;  Move to monitor     (Win+Shift+Alt)
-;    Win+Shift+Alt+R/I  →  send active window to the monitor on the left / right
-;    Win+Shift+Alt+D/T  →  send active window to the monitor above / below
+;  Move to monitor     (Win+Alt+Ctrl)
+;    Win+Alt+Ctrl+R/I   →  send active window to the monitor on the left / right
+;    Win+Alt+Ctrl+D/T   →  send active window to the monitor above / below
 ;
 ;  Window reorder      (Win+Ctrl)
 ;    Win+Ctrl+R/I   →  swap active window one slot left / right in strip
@@ -35,16 +35,16 @@
 #+SC025:: ResizeWindow("shrink")    ; Ergo-L T  (QWERTY K)
 
 ; ── Monitor focus ────────────────────────────────────────────────
-^#+SC024:: FocusMonitor("left")     ; Ergo-L R  (QWERTY J)
-^#+SC026:: FocusMonitor("right")    ; Ergo-L I  (QWERTY L)
-^#+SC017:: FocusMonitor("up")       ; Ergo-L D  (QWERTY I)
-^#+SC025:: FocusMonitor("down")     ; Ergo-L T  (QWERTY K)
+!#SC024:: FocusMonitor("left")      ; Ergo-L R  (QWERTY J)
+!#SC026:: FocusMonitor("right")     ; Ergo-L I  (QWERTY L)
+!#SC017:: FocusMonitor("up")        ; Ergo-L D  (QWERTY I)
+!#SC025:: FocusMonitor("down")      ; Ergo-L T  (QWERTY K)
 
 ; ── Move to monitor ──────────────────────────────────────────────
-!#+SC024:: MoveWindowToMonitor("left")   ; Ergo-L R  (QWERTY J)
-!#+SC026:: MoveWindowToMonitor("right")  ; Ergo-L I  (QWERTY L)
-!#+SC017:: MoveWindowToMonitor("up")     ; Ergo-L D  (QWERTY I)
-!#+SC025:: MoveWindowToMonitor("down")   ; Ergo-L T  (QWERTY K)
+^!#SC024:: MoveWindowToMonitor("left")   ; Ergo-L R  (QWERTY J)
+^!#SC026:: MoveWindowToMonitor("right")  ; Ergo-L I  (QWERTY L)
+^!#SC017:: MoveWindowToMonitor("up")     ; Ergo-L D  (QWERTY I)
+^!#SC025:: MoveWindowToMonitor("down")   ; Ergo-L T  (QWERTY K)
 
 ; ── Reorder ──────────────────────────────────────────────────────
 ^#SC024:: SwapWindow("left")        ; Ergo-L R  (QWERTY J)
@@ -333,8 +333,10 @@ FocusMonitor(dir) {
         return
 
     targetIdx := (dir = "left" || dir = "up") ? curIdx - 1 : curIdx + 1
-    if targetIdx < 1 || targetIdx > monitors.Length
-        return
+    if targetIdx < 1
+        targetIdx := monitors.Length
+    else if targetIdx > monitors.Length
+        targetIdx := 1
 
     targetMon := monitors[targetIdx].hMon
     ws := g_workspaces[targetMon]
@@ -414,8 +416,10 @@ MoveWindowToMonitor(dir) {
         return
 
     targetMonIdx := (dir = "left" || dir = "up") ? curMonIdx - 1 : curMonIdx + 1
-    if targetMonIdx < 1 || targetMonIdx > monitors.Length
-        return
+    if targetMonIdx < 1
+        targetMonIdx := monitors.Length
+    else if targetMonIdx > monitors.Length
+        targetMonIdx := 1
 
     targetMon := monitors[targetMonIdx].hMon
     targetWs  := g_workspaces[targetMon]
