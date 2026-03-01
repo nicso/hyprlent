@@ -363,6 +363,9 @@ FocusMonitor(dir) {
         WinRestore("ahk_id " targetHwnd)
     WinActivate("ahk_id " targetHwnd)
     GetMonitorWorkArea(targetHwnd, &mL, &mT, &mR, &mB)
+    ; Move the cursor to the centre of the target monitor so new windows
+    ; (Win+E, etc.) open on the right screen.
+    DllCall("SetCursorPos", "Int", (mL + mR) // 2, "Int", (mT + mB) // 2)
     RepositionStrip(ws, wsIdx, targetMon, mL, mT, mR - mL, mB - mT)
 }
 
