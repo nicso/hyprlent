@@ -1112,22 +1112,34 @@ _OnWindowDestroyed(hwnd) {
     if g_windowWidth.Has(hwnd)
         g_windowWidth.Delete(hwnd)
     _HideBandeau(hwnd)
+    removedIdx := 0
     if g_workspaces.Has(hMon) {
         ws := g_workspaces[hMon]
         for idx, h in ws {
             if h = hwnd {
+                removedIdx := idx
                 ws.RemoveAt(idx)
                 break
             }
         }
     }
-    ; Reposition the strip immediately so the layout stays correct
-    try
-        activeHwnd := WinGetID("A")
-    catch
+    if !g_workspaces.Has(hMon) || g_workspaces[hMon].Length = 0
         return
-    if _GetContext(activeHwnd, &ws, &wsIdx, &curMon, &mL, &mT, &mW, &mH)
-        RepositionStrip(ws, wsIdx, curMon, mL, mT, mW, mH)
+    ws := g_workspaces[hMon]
+    ; Default: slide focus to the slot the closed window occupied (clamped)
+    focusIdx := removedIdx > 0 ? Min(removedIdx, ws.Length) : 1
+    ; Prefer the window currently in the foreground if it lives on the same monitor
+    try {
+        activeHwnd := WinGetID("A")
+        for idx, h in ws {
+            if h = activeHwnd {
+                focusIdx := idx
+                break
+            }
+        }
+    }
+    GetMonitorWorkArea(ws[focusIdx], &mL, &mT, &mR, &mB)
+    RepositionStrip(ws, focusIdx, hMon, mL, mT, mR - mL, mB - mT)
 }
 
 ; Called after the user finishes a move/resize: detects monitor changes.
