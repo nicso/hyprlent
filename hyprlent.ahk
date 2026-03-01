@@ -7,15 +7,17 @@
 ;  Hotkeys use scan codes (physical key positions, layout-independent)
 ;  Ergo-L → QWERTY equivalent :  R=J  I=L  D=I  T=K
 ;
-;  Directional focus + resize   (Win+Shift)
-;    Win+Shift+R/I  →  scroll left/right
-;    Win+Shift+D    →  back to bandeau mode (focused fills all, others → thin sidebars)
-;    Win+Shift+T    →  enter split view  (2/3 → 1/2 → 1/3 of monitor width)
+;  Directional focus   (Win+Shift)
+;    Win+Shift+R/I  →  scroll left / right in strip
+;
+;  Resize              (Win+Shift)
+;    Win+Shift+D    →  grow focused window  (⅓ → ½ → ⅔ → full / bandeau)
+;    Win+Shift+T    →  shrink focused window  (bandeau → ⅔ → ½ → ⅓ → minimise)
+;    Win+Shift+1–4  →  set number of visible split tiles
 ;
 ;  Window reorder      (Win+Ctrl)
-;    Win+Ctrl+R         →  move active window one slot left  in the strip
-;    Win+Ctrl+I         →  move active window one slot right in the strip
-;    Win+Shift+Q        →  close active window
+;    Win+Ctrl+R/I   →  swap active window one slot left / right in strip
+;    Win+Shift+Q    →  close active window
 ; ─────────────────────────────────────────────────────────────────
 
 ; ── Focus / resize ───────────────────────────────────────────────
@@ -123,8 +125,9 @@ global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused windo
 global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
 global SPLIT_FRAC_DEFAULT := 0.60 ; default focused-width fraction for windows that haven't been resized
 global g_viewportStart  := Map() ; HMONITOR → HWND of the leftmost visible tile
-global g_hooks  := []            ; HWINEVENTHOOK handles (for cleanup on exit)
-global g_hookCb := 0             ; CallbackCreate pointer (for cleanup on exit)
+global g_hooks     := []         ; HWINEVENTHOOK handles (for cleanup on exit)
+global g_hookCb    := 0          ; CallbackCreate pointer (for cleanup on exit)
+global g_offscreen := Map()      ; HWND → true when we moved it to x-32768 (skip redundant WinMove)
 
 ; ── Animation engine ──────────────────────────────────────────────
 ; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
@@ -424,17 +427,20 @@ _BandeauBitmap(primary, secondary, w, h, bgColorHex, textColorHex) {
 ; On subsequent calls the Gui is reused: the position is updated synchronously
 ; and the GDI bitmap is only re-rendered when the window title has changed.
 _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
-    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, BANDEAU_W
+    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, g_offscreen, BANDEAU_W
 
     title := ""
     try title := WinGetTitle("ahk_id " hwnd)
 
-    ; Move the real window off-screen (harmless if already there).
-    try {
-        if WinGetMinMax("ahk_id " hwnd) = 1
-            WinRestore("ahk_id " hwnd)
+    ; Move the real window off-screen — skip if already there to avoid a redundant API round-trip.
+    if !g_offscreen.Has(hwnd) {
+        try {
+            if WinGetMinMax("ahk_id " hwnd) = 1
+                WinRestore("ahk_id " hwnd)
+        }
+        try WinMove(x - 32768, monTop, BANDEAU_W, monH, "ahk_id " hwnd)
+        g_offscreen[hwnd] := true
     }
-    try WinMove(x - 32768, monTop, BANDEAU_W, monH, "ahk_id " hwnd)
 
     if g_bandeaux.Has(hwnd) {
         ; ── Reuse existing Gui ────────────────────────────────────────
@@ -508,7 +514,7 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
 
 ; Destroys the bandeau GUI and its GDI bitmap for a window.
 _HideBandeau(hwnd) {
-    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps
+    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, g_offscreen
     if g_bandeaux.Has(hwnd) {
         g_bandeaux[hwnd].Destroy()
         g_bandeaux.Delete(hwnd)
@@ -519,6 +525,8 @@ _HideBandeau(hwnd) {
         DllCall("DeleteObject", "Ptr", g_bitmaps[hwnd])
         g_bitmaps.Delete(hwnd)
     }
+    if g_offscreen.Has(hwnd)
+        g_offscreen.Delete(hwnd)
 }
 
 ; Called when the user clicks a bandeau — focuses the real window
@@ -825,6 +833,10 @@ _SetupEventHooks() {
     g_hooks.Push(DllCall("SetWinEventHook",
         "UInt", 0x0016, "UInt", 0x0017, "Ptr", 0, "Ptr", pCb,
         "UInt", 0, "UInt", 0, "UInt", flags, "Ptr"))
+    ; EVENT_SYSTEM_MOVESIZEEND (0x000B) — detect monitor changes after drag
+    g_hooks.Push(DllCall("SetWinEventHook",
+        "UInt", 0x000B, "UInt", 0x000B, "Ptr", 0, "Ptr", pCb,
+        "UInt", 0, "UInt", 0, "UInt", flags, "Ptr"))
 }
 
 _WinEventProc(hHook, event, hwnd, idObject, idChild, idEventThread, dwmsEventTime) {
@@ -838,6 +850,8 @@ _WinEventProc(hHook, event, hwnd, idObject, idChild, idEventThread, dwmsEventTim
         _OnWindowDestroyed(hwnd)
     else if event = 0x0017                  ; EVENT_SYSTEM_MINIMIZEEND
         _OnWindowForeground(hwnd)
+    else if event = 0x000B                  ; EVENT_SYSTEM_MOVESIZEEND
+        _OnWindowMoved(hwnd)
 }
 
 ; Called when a window gains foreground: add to strip if not yet tracked.
@@ -884,6 +898,57 @@ _OnWindowDestroyed(hwnd) {
         return
     if _GetContext(activeHwnd, &ws, &wsIdx, &curMon, &mL, &mT, &mW, &mH)
         RepositionStrip(ws, wsIdx, curMon, mL, mT, mW, mH)
+}
+
+; Called after the user finishes a move/resize: detects monitor changes.
+_OnWindowMoved(hwnd) {
+    global g_workspaces, g_windowMonitor
+    if !g_windowMonitor.Has(hwnd)
+        return
+    oldMon := g_windowMonitor[hwnd]
+    try
+        newMon := GetWindowMonitor(hwnd)
+    catch
+        return
+    if newMon = oldMon
+        return
+    ; Remove from old monitor's workspace
+    if g_workspaces.Has(oldMon) {
+        ws := g_workspaces[oldMon]
+        for idx, h in ws {
+            if h = hwnd {
+                ws.RemoveAt(idx)
+                break
+            }
+        }
+    }
+    ; Register on new monitor
+    g_windowMonitor[hwnd] := newMon
+    if !g_workspaces.Has(newMon)
+        g_workspaces[newMon] := []
+    g_workspaces[newMon].Push(hwnd)
+    ; Reposition old monitor (if it still has windows)
+    if g_workspaces.Has(oldMon) && g_workspaces[oldMon].Length > 0 {
+        ws := g_workspaces[oldMon]
+        try
+            activeHwnd := WinGetID("A")
+        catch
+            activeHwnd := 0
+        focusIdx := 1
+        for idx, h in ws {
+            if h = activeHwnd {
+                focusIdx := idx
+                break
+            }
+        }
+        GetMonitorWorkArea(ws[focusIdx], &mL, &mT, &mR, &mB)
+        RepositionStrip(ws, focusIdx, oldMon, mL, mT, mR - mL, mB - mT)
+    }
+    ; Reposition new monitor around the moved window
+    ws := g_workspaces[newMon]
+    wsIdx := ws.Length   ; moved window is at the end
+    GetMonitorWorkArea(hwnd, &mL, &mT, &mR, &mB)
+    RepositionStrip(ws, wsIdx, newMon, mL, mT, mR - mL, mB - mT)
 }
 
 _CleanupHooks(*) {
