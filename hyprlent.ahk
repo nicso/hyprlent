@@ -19,6 +19,10 @@
 ;    Win+Shift+Ctrl+R/I →  move focus to the monitor on the left / right
 ;    Win+Shift+Ctrl+D/T →  move focus to the monitor above / below
 ;
+;  Move to monitor     (Win+Shift+Alt)
+;    Win+Shift+Alt+R/I  →  send active window to the monitor on the left / right
+;    Win+Shift+Alt+D/T  →  send active window to the monitor above / below
+;
 ;  Window reorder      (Win+Ctrl)
 ;    Win+Ctrl+R/I   →  swap active window one slot left / right in strip
 ;    Win+Shift+Q    →  close active window
@@ -35,6 +39,12 @@
 ^#+SC026:: FocusMonitor("right")    ; Ergo-L I  (QWERTY L)
 ^#+SC017:: FocusMonitor("up")       ; Ergo-L D  (QWERTY I)
 ^#+SC025:: FocusMonitor("down")     ; Ergo-L T  (QWERTY K)
+
+; ── Move to monitor ──────────────────────────────────────────────
+!#+SC024:: MoveWindowToMonitor("left")   ; Ergo-L R  (QWERTY J)
+!#+SC026:: MoveWindowToMonitor("right")  ; Ergo-L I  (QWERTY L)
+!#+SC017:: MoveWindowToMonitor("up")     ; Ergo-L D  (QWERTY I)
+!#+SC025:: MoveWindowToMonitor("down")   ; Ergo-L T  (QWERTY K)
 
 ; ── Reorder ──────────────────────────────────────────────────────
 ^#SC024:: SwapWindow("left")        ; Ergo-L R  (QWERTY J)
@@ -352,6 +362,84 @@ FocusMonitor(dir) {
     WinActivate("ahk_id " targetHwnd)
     GetMonitorWorkArea(targetHwnd, &mL, &mT, &mR, &mB)
     RepositionStrip(ws, wsIdx, targetMon, mL, mT, mR - mL, mB - mT)
+}
+
+
+; Sends the active window to the nearest monitor in the given direction,
+; appending it to the right of that monitor's strip and keeping focus on it.
+; dir ∈ { "left", "right", "up", "down" }
+MoveWindowToMonitor(dir) {
+    global g_workspaces, g_windowMonitor, g_monitorFocus
+
+    try {
+        curHwnd := WinGetID("A")
+    } catch {
+        return
+    }
+
+    if !_GetContext(curHwnd, &ws, &curIdx, &curMon, &monLeft, &monTop, &monW, &monH)
+        return
+
+    ; Build sorted monitor list (same axis logic as FocusMonitor)
+    vertical := (dir = "up" || dir = "down")
+    monitors := []
+    for hMon, mws in g_workspaces {
+        refHwnd := (hMon = curMon) ? curHwnd : (mws.Length > 0 ? mws[1] : 0)
+        if !refHwnd
+            continue
+        GetMonitorWorkArea(refHwnd, &mL, &mT, &mR, &mB)
+        monitors.Push({ hMon: hMon, pos: vertical ? mT : mL })
+    }
+    if monitors.Length < 2
+        return
+
+    loop monitors.Length - 1 {
+        i := A_Index
+        loop monitors.Length - i {
+            j := i + A_Index - 1
+            if monitors[j].pos > monitors[j+1].pos {
+                tmp := monitors[j], monitors[j] := monitors[j+1], monitors[j+1] := tmp
+            }
+        }
+    }
+
+    curMonIdx := 0
+    for idx, m in monitors {
+        if m.hMon = curMon {
+            curMonIdx := idx
+            break
+        }
+    }
+    if curMonIdx = 0
+        return
+
+    targetMonIdx := (dir = "left" || dir = "up") ? curMonIdx - 1 : curMonIdx + 1
+    if targetMonIdx < 1 || targetMonIdx > monitors.Length
+        return
+
+    targetMon := monitors[targetMonIdx].hMon
+    targetWs  := g_workspaces[targetMon]
+    if targetWs.Length = 0
+        return   ; no anchor window to query the work area
+
+    ; Snapshot target monitor work area before touching anything
+    GetMonitorWorkArea(targetWs[1], &tL, &tT, &tR, &tB)
+
+    ; ── Transfer the window ──────────────────────────────────────────
+    ws.RemoveAt(curIdx)
+    g_windowMonitor[curHwnd] := targetMon
+    targetWs.Push(curHwnd)
+    g_monitorFocus[targetMon] := curHwnd
+
+    ; Reposition old monitor (leave it tidy if windows remain)
+    if ws.Length > 0 {
+        newIdx := Min(curIdx, ws.Length)
+        RepositionStrip(ws, newIdx, curMon, monLeft, monTop, monW, monH)
+    }
+
+    ; Bring the window to the target monitor and keep focus on it
+    WinActivate("ahk_id " curHwnd)
+    RepositionStrip(targetWs, targetWs.Length, targetMon, tL, tT, tR - tL, tB - tT)
 }
 
 
