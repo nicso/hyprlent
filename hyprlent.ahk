@@ -83,6 +83,7 @@ global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-ri
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
 global g_bandeaux     := Map()   ; HWND (Ptr)     → Gui (thin sidebar overlay)
+global g_bitmaps      := Map()   ; HWND (Ptr)     → HBITMAP rendered for that bandeau
 global BANDEAU_W        := 40    ; px — width of each sidebar bandeau
 global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused window
 global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
@@ -317,9 +318,91 @@ ResizeWindow(dir) {
 }
 
 
+; Renders a BANDEAU_W × monH GDI bitmap with a rotated window title.
+; Uses CreateFontIndirectW with lfEscapement=900 (baseline goes upward).
+; Returns an HBITMAP — caller must DeleteObject when done.
+_BandeauBitmap(primary, secondary, w, h, bgColorHex, textColorHex) {
+    ; "RRGGBB" hex string → COLORREF (0x00BBGGRR)
+    _cr(hex) {
+        c := Integer("0x" hex)
+        return ((c >> 16) & 0xFF) | (c & 0xFF00) | ((c & 0xFF) << 16)
+    }
+
+    ; Memory DC + colour bitmap (must use screen DC for correct colour depth)
+    hdcScr  := DllCall("GetDC", "Ptr", 0, "Ptr")
+    hBitmap := DllCall("CreateCompatibleBitmap", "Ptr", hdcScr, "Int", w, "Int", h, "Ptr")
+    hdc     := DllCall("CreateCompatibleDC",     "Ptr", hdcScr, "Ptr")
+    DllCall("ReleaseDC", "Ptr", 0, "Ptr", hdcScr)
+    hOldBmp := DllCall("SelectObject", "Ptr", hdc, "Ptr", hBitmap, "Ptr")
+
+    ; GM_ADVANCED is required for lfEscapement to take effect in MM_TEXT.
+    ; In the default GM_COMPATIBLE mode the escapement angle is always forced to 0.
+    DllCall("SetGraphicsMode", "Ptr", hdc, "Int", 2)  ; GM_ADVANCED = 2
+
+    ; Background fill
+    hBg := DllCall("CreateSolidBrush", "UInt", _cr(bgColorHex), "Ptr")
+    rc  := Buffer(16, 0)
+    NumPut("Int", 0, rc,  0), NumPut("Int", 0, rc,  4)
+    NumPut("Int", w, rc,  8), NumPut("Int", h, rc, 12)
+    DllCall("FillRect",    "Ptr", hdc, "Ptr", rc, "Ptr", hBg)
+    DllCall("DeleteObject","Ptr", hBg)
+
+    ; 1px border strips on left and right edges
+    hBorder := DllCall("CreateSolidBrush", "UInt", _cr("2D2D45"), "Ptr")
+    rcL := Buffer(16, 0)
+    NumPut("Int", 0, rcL,  0), NumPut("Int", 0, rcL,  4)
+    NumPut("Int", 1, rcL,  8), NumPut("Int", h, rcL, 12)
+    DllCall("FillRect", "Ptr", hdc, "Ptr", rcL, "Ptr", hBorder)
+    rcR := Buffer(16, 0)
+    NumPut("Int", w-1, rcR, 0), NumPut("Int", 0, rcR,  4)
+    NumPut("Int", w,   rcR, 8), NumPut("Int", h, rcR, 12)
+    DllCall("FillRect",    "Ptr", hdc, "Ptr", rcR, "Ptr", hBorder)
+    DllCall("DeleteObject","Ptr", hBorder)
+
+    ; Helper: builds a LOGFONTW for Segoe UI rotated 90°
+    _lf(sz, bold) {
+        lf := Buffer(92, 0)
+        NumPut("Int",   sz,           lf,  0)   ; lfHeight
+        NumPut("Int",   900,          lf,  8)   ; lfEscapement
+        NumPut("Int",   900,          lf, 12)   ; lfOrientation
+        NumPut("Int",   bold?700:400, lf, 16)   ; lfWeight
+        NumPut("UChar", 1,            lf, 23)   ; DEFAULT_CHARSET
+        NumPut("UChar", 4,            lf, 24)   ; OUT_TT_PRECIS
+        NumPut("UChar", 4,            lf, 26)   ; ANTIALIASED_QUALITY
+        StrPut("Segoe UI", lf.Ptr + 28, 32, "UTF-16")
+        return lf
+    }
+
+    DllCall("SetBkMode",    "Ptr", hdc, "Int",  1)
+    DllCall("SetTextColor", "Ptr", hdc, "UInt", _cr(textColorHex))
+    DllCall("SetTextAlign", "Ptr", hdc, "UInt", 0)   ; TA_LEFT
+
+    ; Reading direction goes from high-y → low-y in the bitmap.
+    ; Primary (app name) at h//2 is read first; secondary (doc) at h//4 is read after.
+    hFontB := DllCall("CreateFontIndirectW", "Ptr", _lf(-16, 1), "Ptr")
+    DllCall("SelectObject", "Ptr", hdc, "Ptr", hFontB, "Ptr")
+    DllCall("TextOutW", "Ptr", hdc, "Int", 2, "Int", h // 2,
+        "Str", primary, "Int", StrLen(primary))
+    DllCall("DeleteObject", "Ptr", hFontB)
+
+    if secondary != "" {
+        hFontR := DllCall("CreateFontIndirectW", "Ptr", _lf(-12, 0), "Ptr")
+        DllCall("SelectObject", "Ptr", hdc, "Ptr", hFontR, "Ptr")
+        DllCall("TextOutW", "Ptr", hdc, "Int", 2, "Int", h // 4,
+            "Str", secondary, "Int", StrLen(secondary))
+        DllCall("DeleteObject", "Ptr", hFontR)
+    }
+
+    ; Cleanup DC (fonts are auto-deselected on DeleteDC)
+    DllCall("SelectObject", "Ptr", hdc, "Ptr", hOldBmp)
+    DllCall("DeleteDC",     "Ptr", hdc)
+
+    return hBitmap
+}
+
 ; Creates (or replaces) the thin sidebar GUI for a non-focused window.
 _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
-    global g_bandeaux, BANDEAU_W
+    global g_bandeaux, g_bitmaps, BANDEAU_W
 
     title := ""
     try title := WinGetTitle("ahk_id " hwnd)
@@ -332,20 +415,18 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
     }
     try WinMove(x - 32768, monTop, BANDEAU_W, monH, "ahk_id " hwnd)
 
-    vertical := ""
-    loop StrLen(title)
-        vertical .= SubStr(title, A_Index, 1) . "`n"
-
     b := Gui("+AlwaysOnTop -Caption -Border +ToolWindow")
-    b.BackColor := bgColor
     b.MarginX := 0
     b.MarginY := 0
-    b.SetFont("s9 cC8C8D4", "Segoe UI")
-    ; 1px border strips on left and right edges, text centred in the remaining width
-    borderColor := "2D2D45"
-    b.Add("Text", "x0 y0 w1 h" monH " Background" borderColor)
-    b.Add("Text", "x" (BANDEAU_W - 1) " y0 w1 h" monH " Background" borderColor)
-    ctrl := b.Add("Text", "x1 y0 w" (BANDEAU_W - 2) " h" monH " +0x1 Background" bgColor, vertical)
+
+    ; Split "doc - App Name" → primary = "App Name" (bold), secondary = "doc"
+    primary   := RegExReplace(title, "^.* - ", "")
+    secondary := primary != title ? SubStr(title, 1, StrLen(title) - StrLen(primary) - 3) : ""
+
+    hBitmap := _BandeauBitmap(primary, secondary, BANDEAU_W, monH, bgColor, "C8C8D4")
+    ctrl    := b.Add("Pic", "x0 y0 w" BANDEAU_W " h" monH, "HBITMAP:*" hBitmap)
+    g_bitmaps[hwnd] := hBitmap
+
     b.Show("x" x " y" monTop " w" BANDEAU_W " h" monH " NoActivate")
 
     ; Hard-clip the window to its exact pixel bounds.
@@ -374,12 +455,16 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
     g_bandeaux[hwnd] := b
 }
 
-; Destroys the bandeau GUI for a window.
+; Destroys the bandeau GUI and its GDI bitmap for a window.
 _HideBandeau(hwnd) {
-    global g_bandeaux
+    global g_bandeaux, g_bitmaps
     if g_bandeaux.Has(hwnd) {
         g_bandeaux[hwnd].Destroy()
         g_bandeaux.Delete(hwnd)
+    }
+    if g_bitmaps.Has(hwnd) {
+        DllCall("DeleteObject", "Ptr", g_bitmaps[hwnd])
+        g_bitmaps.Delete(hwnd)
     }
 }
 
