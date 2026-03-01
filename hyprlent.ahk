@@ -64,6 +64,10 @@
 
 ; ── Helpers ───────────────────────────────────────────────────────
 
+global EXCLUDED_EXES    := []
+global EXCLUDED_CLASSES := ["Progman", "WorkerW", "Shell_TrayWnd",
+                             "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow"]
+
 ; Returns true if the window should be considered as a focus target.
 IsValidTarget(hwnd) {
     ; Must not be minimised
@@ -86,6 +90,18 @@ IsValidTarget(hwnd) {
     ; Must have a title
     if WinGetTitle("ahk_id " hwnd) = ""
         return false
+
+    ; Exclusion list
+    try {
+        cls := WinGetClass("ahk_id " hwnd)
+        for c in EXCLUDED_CLASSES
+            if cls = c
+                return false
+        exe := WinGetProcessName("ahk_id " hwnd)
+        for e in EXCLUDED_EXES
+            if exe = e
+                return false
+    }
 
     return true
 }
@@ -136,19 +152,22 @@ _GetContext(hwnd, &ws, &wsIdx, &curMon, &monLeft, &monTop, &monW, &monH) {
 global g_workspaces   := Map()   ; HMONITOR (Ptr) → Array of HWNDs, left-to-right
 global g_windowMonitor := Map()  ; HWND (Ptr)     → HMONITOR (logical ownership)
 global g_windowWidth  := Map()   ; HWND (Ptr)     → width fraction (1/3 | 1/2 | 2/3 | 1)
+global g_windowSizes  := Map()   ; exe name       → width fraction (persisted across restarts)
 global g_bandeaux      := Map()   ; HWND (Ptr)     → Gui (thin sidebar overlay)
 global g_bandeauPics   := Map()   ; HWND (Ptr)     → GuiCtrl (Pic inside that Gui)
 global g_bandeauTitles := Map()   ; HWND (Ptr)     → last title rendered (bitmap cache key)
 global g_bitmaps       := Map()   ; HWND (Ptr)     → HBITMAP rendered for that bandeau
 global BANDEAU_W        := 40    ; px — width of each sidebar bandeau
 global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused window
-global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
+global g_tileCounts       := Map()  ; HMONITOR → max visible split tiles
+global TILE_COUNT_DEFAULT := 3      ; fallback tile count per monitor
 global SPLIT_FRAC_DEFAULT := 0.60 ; default focused-width fraction for windows that haven't been resized
 global g_viewportStart  := Map() ; HMONITOR → HWND of the leftmost visible tile
 global g_hooks     := []         ; HWINEVENTHOOK handles (for cleanup on exit)
 global g_hookCb    := 0          ; CallbackCreate pointer (for cleanup on exit)
-global g_offscreen    := Map()   ; HWND → true when we moved it to x-32768 (skip redundant WinMove)
-global g_monitorFocus := Map()   ; HMONITOR → HWND last focused on that monitor
+global g_offscreen         := Map()   ; HWND → true when we moved it to x-32768 (skip redundant WinMove)
+global g_bandeauLastRender := Map()   ; HWND → A_TickCount of last bitmap re-render
+global g_monitorFocus      := Map()   ; HMONITOR → HWND last focused on that monitor
 
 ; ── Animation engine ──────────────────────────────────────────────
 ; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
@@ -227,7 +246,6 @@ _AnimTick() {
 ; Scrolls left or right in niri style:
 ; windows on the same monitor live in a persistent ordered strip; the target
 ; fills the monitor and all neighbours slide off-screen to the sides.
-; New windows are appended to the right of the strip.  No wrap at edges.
 ; dir ∈ { "left", "right" }
 FocusDirection(dir) {
     global g_workspaces, g_windowMonitor, g_windowWidth
@@ -236,25 +254,6 @@ FocusDirection(dir) {
         curHwnd := WinGetID("A")
     } catch {
         return
-    }
-
-    ; ── Lightweight prune ─────────────────────────────────────────
-    ; WinEventHooks handle the common cases; WinExist catches anything that
-    ; slips through (1 call/window vs 4 with the old IsValidTarget approach).
-    for mon, ws in g_workspaces {
-        pruned := []
-        for hwnd in ws {
-            if WinExist("ahk_id " hwnd)
-                pruned.Push(hwnd)
-            else {
-                if g_windowMonitor.Has(hwnd)
-                    g_windowMonitor.Delete(hwnd)
-                if g_windowWidth.Has(hwnd)
-                    g_windowWidth.Delete(hwnd)
-                _HideBandeau(hwnd)
-            }
-        }
-        g_workspaces[mon] := pruned
     }
 
     ; Edge-case guard: active window not yet registered (hook hasn't fired yet)
@@ -272,9 +271,10 @@ FocusDirection(dir) {
 
     targetIdx := (dir = "left") ? curIdx - 1 : curIdx + 1
 
-    ; Clamp at edges — do nothing if already at boundary
-    if targetIdx < 1 || targetIdx > ws.Length
-        return
+    if targetIdx < 1
+        targetIdx := ws.Length
+    else if targetIdx > ws.Length
+        targetIdx := 1
 
     ; ── Activate target ──────────────────────────────────────────
     targetHwnd := ws[targetIdx]
@@ -492,6 +492,14 @@ ResizeWindow(dir) {
 
     g_windowWidth[curHwnd] := steps[newStepIdx]
 
+    ; Persist size keyed by exe so future windows start at the same size
+    try {
+        global g_windowSizes
+        exe := WinGetProcessName("ahk_id " curHwnd)
+        g_windowSizes[exe] := steps[newStepIdx]
+        _SaveConfig()
+    }
+
     if !_GetContext(curHwnd, &ws, &wsIdx, &curMon, &monLeft, &monTop, &monW, &monH)
         return
 
@@ -501,24 +509,19 @@ ResizeWindow(dir) {
 
 ; Sets the number of visible split tiles and immediately repositions the strip.
 SetTileCount(n) {
-    global g_workspaces, g_viewportStart, MAX_SPLIT_TILES
-
-    MAX_SPLIT_TILES := n
-
+    global g_tileCounts, g_viewportStart
     try {
         curHwnd := WinGetID("A")
     } catch {
         return
     }
-
     if !_GetContext(curHwnd, &ws, &wsIdx, &curMon, &monLeft, &monTop, &monW, &monH)
         return
-
-    ; Reset viewport so the new count re-centres on the current window
+    g_tileCounts[curMon] := n
     if g_viewportStart.Has(curMon)
         g_viewportStart.Delete(curMon)
-
     RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monW, monH)
+    _SaveConfig()
 }
 
 
@@ -608,7 +611,7 @@ _BandeauBitmap(primary, secondary, w, h, bgColorHex, textColorHex) {
 ; On subsequent calls the Gui is reused: the position is updated synchronously
 ; and the GDI bitmap is only re-rendered when the window title has changed.
 _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
-    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, g_offscreen, BANDEAU_W
+    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, g_offscreen, g_bandeauLastRender, BANDEAU_W
 
     title := ""
     try title := WinGetTitle("ahk_id " hwnd)
@@ -633,22 +636,25 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
         DllCall("SetWindowPos", "Ptr", b.Hwnd, "Ptr", 0,
             "Int", x, "Int", monTop, "Int", BANDEAU_W, "Int", monH, "UInt", 0x14)
 
-        ; Re-render bitmap only when the title has changed.
+        ; Re-render bitmap only when the title has changed, and at most once per 250 ms.
         if !g_bandeauTitles.Has(hwnd) || g_bandeauTitles[hwnd] != title {
-            primary   := RegExReplace(title, "^.* - ", "")
-            secondary := primary != title ? SubStr(title, 1, StrLen(title) - StrLen(primary) - 3) : ""
-            hBitmap   := _BandeauBitmap(primary, secondary, BANDEAU_W, monH, bgColor, "C8C8D4")
-            oldBitmap := g_bitmaps.Has(hwnd) ? g_bitmaps[hwnd] : 0
-            ; Update the Pic control via its Value property (AHK v2 native).
-            ; If the update succeeds, swap bitmaps; on failure keep the old one.
-            try {
-                g_bandeauPics[hwnd].Value := "HBITMAP:*" hBitmap
-                g_bitmaps[hwnd]        := hBitmap
-                g_bandeauTitles[hwnd]  := title
-                if oldBitmap
-                    DllCall("DeleteObject", "Ptr", oldBitmap)
-            } catch {
-                DllCall("DeleteObject", "Ptr", hBitmap)   ; new bitmap unused
+            if !g_bandeauLastRender.Has(hwnd) || A_TickCount - g_bandeauLastRender[hwnd] >= 250 {
+                primary   := RegExReplace(title, "^.* - ", "")
+                secondary := primary != title ? SubStr(title, 1, StrLen(title) - StrLen(primary) - 3) : ""
+                hBitmap   := _BandeauBitmap(primary, secondary, BANDEAU_W, monH, bgColor, "C8C8D4")
+                oldBitmap := g_bitmaps.Has(hwnd) ? g_bitmaps[hwnd] : 0
+                ; Update the Pic control via its Value property (AHK v2 native).
+                ; If the update succeeds, swap bitmaps; on failure keep the old one.
+                try {
+                    g_bandeauPics[hwnd].Value := "HBITMAP:*" hBitmap
+                    g_bitmaps[hwnd]        := hBitmap
+                    g_bandeauTitles[hwnd]  := title
+                    if oldBitmap
+                        DllCall("DeleteObject", "Ptr", oldBitmap)
+                } catch {
+                    DllCall("DeleteObject", "Ptr", hBitmap)   ; new bitmap unused
+                }
+                g_bandeauLastRender[hwnd] := A_TickCount
             }
         }
         return
@@ -695,7 +701,7 @@ _ShowBandeau(hwnd, x, monTop, monH, bgColor := "0D0D1A") {
 
 ; Destroys the bandeau GUI and its GDI bitmap for a window.
 _HideBandeau(hwnd) {
-    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, g_offscreen
+    global g_bandeaux, g_bandeauPics, g_bandeauTitles, g_bitmaps, g_offscreen, g_bandeauLastRender
     if g_bandeaux.Has(hwnd) {
         g_bandeaux[hwnd].Destroy()
         g_bandeaux.Delete(hwnd)
@@ -708,6 +714,8 @@ _HideBandeau(hwnd) {
     }
     if g_offscreen.Has(hwnd)
         g_offscreen.Delete(hwnd)
+    if g_bandeauLastRender.Has(hwnd)
+        g_bandeauLastRender.Delete(hwnd)
 }
 
 ; Called when the user clicks a bandeau — focuses the real window
@@ -745,7 +753,7 @@ _BandeauActivate(hwnd) {
 ;   • fraction < 1.0 — split mode:
 ;       focused gets its fraction, others share the rest equally (no bandeaux).
 RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
-    global g_windowWidth, g_viewportStart, g_anims, BANDEAU_W, BANDEAU_GAP, SPLIT_FRAC_DEFAULT
+    global g_windowWidth, g_viewportStart, g_anims, BANDEAU_W, BANDEAU_GAP, SPLIT_FRAC_DEFAULT, g_tileCounts, TILE_COUNT_DEFAULT
 
     n := ws.Length
     if n = 0
@@ -785,12 +793,11 @@ RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
         }
     } else {
         ; ── Split mode ────────────────────────────────────────────
-        ; Up to MAX_SPLIT_TILES consecutive windows are shown as real tiles.
-        ; The viewport is sticky: it only shifts when the focused window falls
-        ; outside the currently visible range (i.e. it was a bandeau).
-        global MAX_SPLIT_TILES
+        ; Up to TILE_COUNT_DEFAULT (or per-monitor override) consecutive windows
+        ; are shown as real tiles. The viewport is sticky: it only shifts when
+        ; the focused window falls outside the currently visible range.
         step     := BANDEAU_W + BANDEAU_GAP
-        nVisible := Min(n, MAX_SPLIT_TILES)
+        nVisible := Min(n, g_tileCounts.Has(curMon) ? g_tileCounts[curMon] : TILE_COUNT_DEFAULT)
 
         ; Restore viewport from last known state (HWND-keyed, robust to pruning).
         tileL := 0
@@ -1038,7 +1045,7 @@ _WinEventProc(hHook, event, hwnd, idObject, idChild, idEventThread, dwmsEventTim
 ; Called when a window gains foreground: add to strip if not yet tracked,
 ; and always update the per-monitor last-focused tracker.
 _OnWindowForeground(hwnd) {
-    global g_workspaces, g_windowMonitor, g_monitorFocus
+    global g_workspaces, g_windowMonitor, g_monitorFocus, g_windowWidth, g_windowSizes
     if !g_windowMonitor.Has(hwnd) {
         try {
             if !IsValidTarget(hwnd)
@@ -1049,8 +1056,25 @@ _OnWindowForeground(hwnd) {
         }
         if !g_workspaces.Has(hMon)
             g_workspaces[hMon] := []
-        g_workspaces[hMon].Push(hwnd)
+        ws := g_workspaces[hMon]
+        insertIdx := ws.Length + 1
+        if g_monitorFocus.Has(hMon) {
+            focused := g_monitorFocus[hMon]
+            for idx, h in ws {
+                if h = focused {
+                    insertIdx := idx + 1
+                    break
+                }
+            }
+        }
+        ws.InsertAt(insertIdx, hwnd)
         g_windowMonitor[hwnd] := hMon
+        ; Restore saved size for this exe
+        try {
+            exe := WinGetProcessName("ahk_id " hwnd)
+            if g_windowSizes.Has(exe)
+                g_windowWidth[hwnd] := g_windowSizes[exe]
+        }
     }
     g_monitorFocus[g_windowMonitor[hwnd]] := hwnd
 }
@@ -1142,6 +1166,191 @@ _CleanupHooks(*) {
         CallbackFree(g_hookCb)
 }
 
+; ── TOML config ────────────────────────────────────────────────────────────────
+
+; Returns the "left,top" work-area origin for a HMONITOR — stable config key.
+_MonitorKey(hMon) {
+    info := Buffer(40, 0)
+    NumPut("UInt", 40, info, 0)
+    DllCall("GetMonitorInfo", "Ptr", hMon, "Ptr", info)
+    return NumGet(info, 20, "Int") "," NumGet(info, 24, "Int")
+}
+
+; Parses a minimal subset of TOML (sections, scalars, string arrays, quoted keys).
+; Returns Map{ sectionName → Map{ key → value } }
+_TomlRead(path) {
+    result  := Map()
+    section := ""
+    try {
+        f := FileOpen(path, "r", "UTF-8")
+    } catch {
+        return result
+    }
+    while !f.AtEOF {
+        line := Trim(f.ReadLine(), " `t`r`n")
+        ; Strip trailing inline comment (space + #)
+        if (p := InStr(line, " #")) > 0
+            line := Trim(SubStr(line, 1, p - 1))
+        if SubStr(line, 1, 1) = "#" || line = ""
+            continue
+        ; Section header
+        if RegExMatch(line, "^\[(.+)\]$", &m) {
+            section := Trim(m[1], " `t")
+            if !result.Has(section)
+                result[section] := Map()
+            continue
+        }
+        if section = ""
+            continue
+        p := InStr(line, "=")
+        if !p
+            continue
+        key := Trim(SubStr(line, 1, p - 1), " `t`"'")
+        val := Trim(SubStr(line, p + 1),    " `t")
+        ; Parse value
+        if val = "[]"
+            result[section][key] := []
+        else if SubStr(val, 1, 1) = "[" {
+            arr   := []
+            inner := SubStr(val, 2, StrLen(val) - 2)
+            for item in StrSplit(inner, ",") {
+                item := Trim(item, " `t`"'")
+                if item != ""
+                    arr.Push(item)
+            }
+            result[section][key] := arr
+        } else if SubStr(val, 1, 1) = "`"" || SubStr(val, 1, 1) = "'" {
+            result[section][key] := Trim(val, "`"'")
+        } else if InStr(val, ".") {
+            try {
+                result[section][key] := Float(val)
+            } catch {
+                result[section][key] := val
+            }
+        } else {
+            try {
+                result[section][key] := Integer(val)
+            } catch {
+                result[section][key] := val
+            }
+        }
+    }
+    f.Close()
+    return result
+}
+
+; Formats a single AHK value as a TOML literal.
+_TomlFmtVal(v) {
+    if v is Array {
+        out := "["
+        for i, item in v {
+            if i > 1
+                out .= ", "
+            out .= '`"' item '`"'
+        }
+        return out "]"
+    }
+    if v is Float
+        return Format("{:.2f}", v)
+    if v is Integer
+        return v
+    return '`"' v '`"'
+}
+
+; Writes Map{ section → Map{ key → value } } to a TOML file.
+_TomlWrite(path, data) {
+    out := ""
+    for section, entries in data {
+        out .= "[" section "]`n"
+        for key, val in entries {
+            k   := InStr(key, ",") ? '`"' key '`"' : key
+            out .= k " = " _TomlFmtVal(val) "`n"
+        }
+        out .= "`n"
+    }
+    try FileDelete(path)
+    f := FileOpen(path, "w", "UTF-8")
+    f.Write(out)
+    f.Close()
+}
+
+; Loads config from hyprlent.toml.
+; pass = "scalars"     → reads [config] and initialises globals
+; pass = "tile_counts" → reads [tile_counts] and populates g_tileCounts (needs g_workspaces)
+_LoadConfig(pass) {
+    global TILE_COUNT_DEFAULT, BANDEAU_W, ANIM_DUR, BORDER_ACTIVE, SPLIT_FRAC_DEFAULT
+    global EXCLUDED_EXES, EXCLUDED_CLASSES, g_tileCounts, g_workspaces
+    static cfgPath := A_ScriptDir "\hyprlent.toml"
+
+    data := _TomlRead(cfgPath)
+
+    if pass = "scalars" && !FileExist(cfgPath)
+        _SaveConfig()   ; write defaults on first run
+
+    if pass = "scalars" {
+        if data.Has("config") {
+            cfg := data["config"]
+            if cfg.Has("tile_count_default")
+                TILE_COUNT_DEFAULT := cfg["tile_count_default"]
+            if cfg.Has("bandeau_width")
+                BANDEAU_W := cfg["bandeau_width"]
+            if cfg.Has("anim_duration")
+                ANIM_DUR := cfg["anim_duration"]
+            if cfg.Has("border_color_active")
+                BORDER_ACTIVE := Integer("0x" . cfg["border_color_active"])
+            if cfg.Has("split_frac_default")
+                SPLIT_FRAC_DEFAULT := cfg["split_frac_default"]
+            if cfg.Has("excluded_exes")
+                EXCLUDED_EXES := cfg["excluded_exes"]
+            if cfg.Has("excluded_classes")
+                EXCLUDED_CLASSES := cfg["excluded_classes"]
+        }
+        if data.Has("window_sizes") {
+            for exe, frac in data["window_sizes"]
+                g_windowSizes[exe] := frac
+        }
+        return
+    }
+
+    if pass = "tile_counts" {
+        if data.Has("tile_counts") {
+            tc := data["tile_counts"]
+            for hMon, ws in g_workspaces {
+                k := _MonitorKey(hMon)
+                if tc.Has(k)
+                    g_tileCounts[hMon] := tc[k]
+            }
+        }
+    }
+}
+
+; Persists current config globals and per-monitor tile counts to hyprlent.toml.
+_SaveConfig() {
+    global TILE_COUNT_DEFAULT, BANDEAU_W, ANIM_DUR, BORDER_ACTIVE, SPLIT_FRAC_DEFAULT
+    global EXCLUDED_EXES, EXCLUDED_CLASSES, g_tileCounts, g_workspaces, g_windowSizes
+    static cfgPath := A_ScriptDir "\hyprlent.toml"
+
+    cfg := Map(
+        "tile_count_default", TILE_COUNT_DEFAULT,
+        "bandeau_width",      BANDEAU_W,
+        "anim_duration",      ANIM_DUR,
+        "border_color_active", Format("{:08X}", BORDER_ACTIVE),
+        "split_frac_default", SPLIT_FRAC_DEFAULT,
+        "excluded_exes",      EXCLUDED_EXES,
+        "excluded_classes",   EXCLUDED_CLASSES
+    )
+
+    tc := Map()
+    for hMon, n in g_tileCounts
+        tc[_MonitorKey(hMon)] := n
+
+    ws := Map()
+    for exe, frac in g_windowSizes
+        ws[exe] := frac
+
+    _TomlWrite(cfgPath, Map("config", cfg, "tile_counts", tc, "window_sizes", ws))
+}
+
 ; ── Initial window discovery ───────────────────────────────────────
 ; Enumerate all valid windows, group them by monitor (sorted left→right),
 ; register ownership, then lay out each monitor's strip immediately.
@@ -1202,6 +1411,8 @@ _InitWorkspaces() {
     }
 }
 
+_LoadConfig("scalars")
 _InitWorkspaces()
+_LoadConfig("tile_counts")
 _SetupEventHooks()
 OnExit(_CleanupHooks)
