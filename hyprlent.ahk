@@ -15,6 +15,9 @@
 ;    Win+Shift+T    →  shrink focused window  (bandeau → ⅔ → ½ → ⅓ → minimise)
 ;    Win+Shift+1–4  →  set number of visible split tiles
 ;
+;  Monitor focus       (Win+Shift+Ctrl)
+;    Win+Shift+Ctrl+R/I →  move focus to the monitor on the left / right
+;
 ;  Window reorder      (Win+Ctrl)
 ;    Win+Ctrl+R/I   →  swap active window one slot left / right in strip
 ;    Win+Shift+Q    →  close active window
@@ -25,6 +28,10 @@
 #+SC026:: FocusDirection("right")   ; Ergo-L I  (QWERTY L)
 #+SC017:: ResizeWindow("grow")      ; Ergo-L D  (QWERTY I)
 #+SC025:: ResizeWindow("shrink")    ; Ergo-L T  (QWERTY K)
+
+; ── Monitor focus ────────────────────────────────────────────────
+^#+SC024:: FocusMonitor("left")     ; Ergo-L R  (QWERTY J)
+^#+SC026:: FocusMonitor("right")    ; Ergo-L I  (QWERTY L)
 
 ; ── Reorder ──────────────────────────────────────────────────────
 ^#SC024:: SwapWindow("left")        ; Ergo-L R  (QWERTY J)
@@ -127,7 +134,8 @@ global SPLIT_FRAC_DEFAULT := 0.60 ; default focused-width fraction for windows t
 global g_viewportStart  := Map() ; HMONITOR → HWND of the leftmost visible tile
 global g_hooks     := []         ; HWINEVENTHOOK handles (for cleanup on exit)
 global g_hookCb    := 0          ; CallbackCreate pointer (for cleanup on exit)
-global g_offscreen := Map()      ; HWND → true when we moved it to x-32768 (skip redundant WinMove)
+global g_offscreen    := Map()   ; HWND → true when we moved it to x-32768 (skip redundant WinMove)
+global g_monitorFocus := Map()   ; HMONITOR → HWND last focused on that monitor
 
 ; ── Animation engine ──────────────────────────────────────────────
 ; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
@@ -263,6 +271,83 @@ FocusDirection(dir) {
 
     ; ── Reposition strip ─────────────────────────────────────────
     RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH)
+}
+
+
+; Moves keyboard focus to the nearest monitor on the left or right.
+; Activates the last focused window on that monitor (falls back to first slot).
+; dir ∈ { "left", "right" }
+FocusMonitor(dir) {
+    global g_workspaces, g_windowMonitor, g_monitorFocus
+
+    try {
+        curHwnd := WinGetID("A")
+    } catch {
+        return
+    }
+    curMon := GetWindowMonitor(curHwnd)
+
+    ; Build a list of monitors (that have windows) sorted by work-area left edge
+    monitors := []
+    for hMon, ws in g_workspaces {
+        if ws.Length = 0
+            continue
+        GetMonitorWorkArea(ws[1], &mL, &mT, &mR, &mB)
+        monitors.Push({ hMon: hMon, x: mL })
+    }
+    if monitors.Length < 2
+        return
+
+    loop monitors.Length - 1 {
+        i := A_Index
+        loop monitors.Length - i {
+            j := i + A_Index - 1
+            if monitors[j].x > monitors[j+1].x {
+                tmp := monitors[j], monitors[j] := monitors[j+1], monitors[j+1] := tmp
+            }
+        }
+    }
+
+    curIdx := 0
+    for idx, m in monitors {
+        if m.hMon = curMon {
+            curIdx := idx
+            break
+        }
+    }
+    if curIdx = 0
+        return
+
+    targetIdx := (dir = "left") ? curIdx - 1 : curIdx + 1
+    if targetIdx < 1 || targetIdx > monitors.Length
+        return
+
+    targetMon := monitors[targetIdx].hMon
+    ws := g_workspaces[targetMon]
+    if ws.Length = 0
+        return
+
+    ; Prefer the window that was last focused on that monitor
+    targetHwnd := ws[1]
+    if g_monitorFocus.Has(targetMon) {
+        candidate := g_monitorFocus[targetMon]
+        if g_windowMonitor.Has(candidate) && g_windowMonitor[candidate] = targetMon
+            targetHwnd := candidate
+    }
+
+    wsIdx := 1
+    for idx, h in ws {
+        if h = targetHwnd {
+            wsIdx := idx
+            break
+        }
+    }
+
+    if WinGetMinMax("ahk_id " targetHwnd) = -1
+        WinRestore("ahk_id " targetHwnd)
+    WinActivate("ahk_id " targetHwnd)
+    GetMonitorWorkArea(targetHwnd, &mL, &mT, &mR, &mB)
+    RepositionStrip(ws, wsIdx, targetMon, mL, mT, mR - mL, mB - mT)
 }
 
 
@@ -854,22 +939,24 @@ _WinEventProc(hHook, event, hwnd, idObject, idChild, idEventThread, dwmsEventTim
         _OnWindowMoved(hwnd)
 }
 
-; Called when a window gains foreground: add to strip if not yet tracked.
+; Called when a window gains foreground: add to strip if not yet tracked,
+; and always update the per-monitor last-focused tracker.
 _OnWindowForeground(hwnd) {
-    global g_workspaces, g_windowMonitor
-    if g_windowMonitor.Has(hwnd)
-        return
-    try {
-        if !IsValidTarget(hwnd)
+    global g_workspaces, g_windowMonitor, g_monitorFocus
+    if !g_windowMonitor.Has(hwnd) {
+        try {
+            if !IsValidTarget(hwnd)
+                return
+            hMon := GetWindowMonitor(hwnd)
+        } catch {
             return
-        hMon := GetWindowMonitor(hwnd)
-    } catch {
-        return
+        }
+        if !g_workspaces.Has(hMon)
+            g_workspaces[hMon] := []
+        g_workspaces[hMon].Push(hwnd)
+        g_windowMonitor[hwnd] := hMon
     }
-    if !g_workspaces.Has(hMon)
-        g_workspaces[hMon] := []
-    g_workspaces[hMon].Push(hwnd)
-    g_windowMonitor[hwnd] := hMon
+    g_monitorFocus[g_windowMonitor[hwnd]] := hwnd
 }
 
 ; Called when a window is destroyed or minimized: remove from strip and reposition.
