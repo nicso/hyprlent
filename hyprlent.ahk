@@ -89,6 +89,7 @@ global g_bitmaps       := Map()   ; HWND (Ptr)     → HBITMAP rendered for that
 global BANDEAU_W        := 40    ; px — width of each sidebar bandeau
 global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused window
 global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
+global SPLIT_FRAC_DEFAULT := 0.60 ; default focused-width fraction for windows that haven't been resized
 global g_viewportStart  := Map() ; HMONITOR → HWND of the leftmost visible tile
 
 ; ── Animation engine ──────────────────────────────────────────────
@@ -270,28 +271,6 @@ FocusDirection(dir) {
     ; Clamp at edges — do nothing if already at boundary
     if targetIdx < 1 || targetIdx > ws.Length
         return
-
-    ; ── Viewport check (split mode only) ─────────────────────────
-    ; If the target is already a visible tile, just activate it without
-    ; repositioning.  The viewport only shifts when navigating to a bandeau.
-    focusFrac := g_windowWidth.Has(ws[curIdx]) ? g_windowWidth[ws[curIdx]] : 1.0
-    if focusFrac < 1.0 && g_viewportStart.Has(curMon) {
-        nVisible := Min(ws.Length, MAX_SPLIT_TILES)
-        vL := 0
-        for i, h in ws {
-            if h = g_viewportStart[curMon] {
-                vL := i
-                break
-            }
-        }
-        if vL > 0 && targetIdx >= vL && targetIdx <= vL + nVisible - 1 {
-            targetHwnd := ws[targetIdx]
-            if WinGetMinMax("ahk_id " targetHwnd) = -1
-                WinRestore("ahk_id " targetHwnd)
-            WinActivate("ahk_id " targetHwnd)
-            return
-        }
-    }
 
     ; ── Activate target ──────────────────────────────────────────
     targetHwnd := ws[targetIdx]
@@ -571,7 +550,7 @@ _BandeauActivate(hwnd) {
 ;   • fraction < 1.0 — split mode:
 ;       focused gets its fraction, others share the rest equally (no bandeaux).
 RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
-    global g_windowWidth, g_viewportStart, BANDEAU_W, BANDEAU_GAP
+    global g_windowWidth, g_viewportStart, BANDEAU_W, BANDEAU_GAP, SPLIT_FRAC_DEFAULT
 
     n := ws.Length
     if n = 0
@@ -584,7 +563,7 @@ RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
         return
     }
 
-    focusFrac := g_windowWidth.Has(ws[targetIdx]) ? g_windowWidth[ws[targetIdx]] : 1.0
+    focusFrac := g_windowWidth.Has(ws[targetIdx]) ? g_windowWidth[ws[targetIdx]] : SPLIT_FRAC_DEFAULT
 
     if focusFrac >= 1.0 {
         ; ── Bandeau mode ──────────────────────────────────────────
@@ -653,10 +632,10 @@ RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
         tileAreaX := monLeft + nBLeft * step
         tileAreaW := monW - (nBLeft + nBRight) * step
 
-        ; Focused window gets its fraction of the tile area (not full monW)
-        ; so the proportion stays consistent regardless of how many bandeaux surround it.
+        ; Focused window gets its stored fraction; non-focused tiles share the rest equally.
+        ; Every focus change triggers a full resize so each window returns to its size on focus.
         focusW := Round(focusFrac * tileAreaW)
-        focusW := Min(focusW, tileAreaW - (nTiles - 1))
+        focusW := Max(1, Min(tileAreaW - (nTiles - 1), focusW))
         otherW := nTiles > 1 ? (tileAreaW - focusW) // (nTiles - 1) : 0
 
         colors := ["0D0D1A", "181828"]
@@ -674,9 +653,9 @@ RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
             i    := tileL + A_Index - 1
             hwnd := ws[i]
             _HideBandeau(hwnd)
-            w := (A_Index = nTiles)  ? tileAreaX + tileAreaW - x
-               : (i = targetIdx)     ? focusW
-               :                       otherW
+            w := (A_Index = nTiles) ? tileAreaX + tileAreaW - x
+               : (i = targetIdx)    ? focusW
+               :                      otherW
             _AnimStart(hwnd, x, monTop, w, monH)
             x += w
         }
