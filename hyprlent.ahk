@@ -214,10 +214,10 @@ FocusDirection(dir) {
     newWindows := []
     for hwnd in WinGetList() {
         try {
+            if g_windowMonitor.Has(hwnd)
+                continue            ; already owned — skip expensive checks
             if !IsValidTarget(hwnd)
                 continue
-            if g_windowMonitor.Has(hwnd)
-                continue            ; already owned by some workspace
             if GetWindowMonitor(hwnd) != curMon
                 continue
             WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
@@ -550,7 +550,7 @@ _BandeauActivate(hwnd) {
 ;   • fraction < 1.0 — split mode:
 ;       focused gets its fraction, others share the rest equally (no bandeaux).
 RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
-    global g_windowWidth, g_viewportStart, BANDEAU_W, BANDEAU_GAP, SPLIT_FRAC_DEFAULT
+    global g_windowWidth, g_viewportStart, g_anims, BANDEAU_W, BANDEAU_GAP, SPLIT_FRAC_DEFAULT
 
     n := ws.Length
     if n = 0
@@ -647,7 +647,8 @@ RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
             x += step
         }
 
-        ; Visible tiles
+        ; Visible tiles — synchronous SetWindowPos so DWM updates this frame
+        static SWP_TILE := 0x0014   ; NOZORDER | NOACTIVATE (no ASYNCWINDOWPOS)
         x := tileAreaX
         loop nTiles {
             i    := tileL + A_Index - 1
@@ -656,7 +657,10 @@ RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
             w := (A_Index = nTiles) ? tileAreaX + tileAreaW - x
                : (i = targetIdx)    ? focusW
                :                      otherW
-            _AnimStart(hwnd, x, monTop, w, monH)
+            if g_anims.Has(hwnd)   ; cancel any in-flight animation
+                g_anims.Delete(hwnd)
+            DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0,
+                "Int", x, "Int", monTop, "Int", w, "Int", monH, "UInt", SWP_TILE)
             x += w
         }
 
