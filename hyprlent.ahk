@@ -89,6 +89,7 @@ global g_bitmaps       := Map()   ; HWND (Ptr)     → HBITMAP rendered for that
 global BANDEAU_W        := 40    ; px — width of each sidebar bandeau
 global BANDEAU_GAP      := 0     ; px — gap between bandeaux and focused window
 global MAX_SPLIT_TILES  := 3     ; max windows shown as real tiles in split mode
+global g_viewportStart  := Map() ; HMONITOR → HWND of the leftmost visible tile
 
 ; ── Animation engine ──────────────────────────────────────────────
 ; g_anims : hwnd → { x1,y1,w1,h1, x2,y2,w2,h2, t0, dur }
@@ -270,6 +271,28 @@ FocusDirection(dir) {
     if targetIdx < 1 || targetIdx > ws.Length
         return
 
+    ; ── Viewport check (split mode only) ─────────────────────────
+    ; If the target is already a visible tile, just activate it without
+    ; repositioning.  The viewport only shifts when navigating to a bandeau.
+    focusFrac := g_windowWidth.Has(ws[curIdx]) ? g_windowWidth[ws[curIdx]] : 1.0
+    if focusFrac < 1.0 && g_viewportStart.Has(curMon) {
+        nVisible := Min(ws.Length, MAX_SPLIT_TILES)
+        vL := 0
+        for i, h in ws {
+            if h = g_viewportStart[curMon] {
+                vL := i
+                break
+            }
+        }
+        if vL > 0 && targetIdx >= vL && targetIdx <= vL + nVisible - 1 {
+            targetHwnd := ws[targetIdx]
+            if WinGetMinMax("ahk_id " targetHwnd) = -1
+                WinRestore("ahk_id " targetHwnd)
+            WinActivate("ahk_id " targetHwnd)
+            return
+        }
+    }
+
     ; ── Activate target ──────────────────────────────────────────
     targetHwnd := ws[targetIdx]
     if WinGetMinMax("ahk_id " targetHwnd) = -1
@@ -277,7 +300,7 @@ FocusDirection(dir) {
     WinActivate("ahk_id " targetHwnd)
 
     ; ── Reposition strip ─────────────────────────────────────────
-    RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH)
+    RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH)
 }
 
 
@@ -326,7 +349,7 @@ ResizeWindow(dir) {
     monW := monRight - monLeft
     monH := monBottom - monTop
 
-    RepositionStrip(ws, wsIdx, monLeft, monTop, monW, monH)
+    RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monW, monH)
 }
 
 
@@ -537,7 +560,7 @@ _BandeauActivate(hwnd) {
         WinRestore("ahk_id " hwnd)
     WinActivate("ahk_id " hwnd)
     GetMonitorWorkArea(hwnd, &monLeft, &monTop, &monRight, &monBottom)
-    RepositionStrip(ws, wsIdx, monLeft, monTop, monRight - monLeft, monBottom - monTop)
+    RepositionStrip(ws, wsIdx, curMon, monLeft, monTop, monRight - monLeft, monBottom - monTop)
 }
 
 
@@ -547,8 +570,8 @@ _BandeauActivate(hwnd) {
 ;       non-focused windows become thin labeled sidebars.
 ;   • fraction < 1.0 — split mode:
 ;       focused gets its fraction, others share the rest equally (no bandeaux).
-RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
-    global g_windowWidth, BANDEAU_W, BANDEAU_GAP
+RepositionStrip(ws, targetIdx, curMon, monLeft, monTop, monW, monH) {
+    global g_windowWidth, g_viewportStart, BANDEAU_W, BANDEAU_GAP
 
     n := ws.Length
     if n = 0
@@ -588,15 +611,40 @@ RepositionStrip(ws, targetIdx, monLeft, monTop, monW, monH) {
         }
     } else {
         ; ── Split mode ────────────────────────────────────────────
-        ; At most MAX_SPLIT_TILES consecutive windows are shown as real tiles,
-        ; centred on the focused window. The rest become bandeaux.
+        ; Up to MAX_SPLIT_TILES consecutive windows are shown as real tiles.
+        ; The viewport is sticky: it only shifts when the focused window falls
+        ; outside the currently visible range (i.e. it was a bandeau).
         global MAX_SPLIT_TILES
-        step := BANDEAU_W + BANDEAU_GAP
+        step     := BANDEAU_W + BANDEAU_GAP
+        nVisible := Min(n, MAX_SPLIT_TILES)
 
-        ; Compute tile range [tileL, tileR], centred on targetIdx
-        tileL := Max(1, targetIdx - (MAX_SPLIT_TILES - 1) // 2)
-        tileR := Min(n, tileL + MAX_SPLIT_TILES - 1)
-        tileL := Max(1, tileR - MAX_SPLIT_TILES + 1)   ; re-clamp if tileR hit boundary
+        ; Restore viewport from last known state (HWND-keyed, robust to pruning).
+        tileL := 0
+        if g_viewportStart.Has(curMon) {
+            for i, h in ws {
+                if h = g_viewportStart[curMon] {
+                    tileL := i
+                    break
+                }
+            }
+        }
+        if tileL = 0   ; viewport not set or its anchor window was pruned
+            tileL := Max(1, targetIdx - (nVisible - 1) // 2)
+
+        tileL := Max(1, Min(n - nVisible + 1, tileL))
+        tileR := Min(n, tileL + nVisible - 1)
+
+        ; If targetIdx is outside the current viewport, shift minimally to include it.
+        if targetIdx < tileL
+            tileL := targetIdx
+        else if targetIdx > tileR
+            tileL := targetIdx - nVisible + 1
+        tileL := Max(1, Min(n - nVisible + 1, tileL))
+        tileR := Min(n, tileL + nVisible - 1)
+        tileL := Max(1, tileR - nVisible + 1)   ; final re-clamp
+
+        g_viewportStart[curMon] := ws[tileL]   ; persist the new viewport start
+
         nTiles  := tileR - tileL + 1
         nBLeft  := tileL - 1
         nBRight := n - tileR
@@ -700,7 +748,7 @@ SwapWindow(dir) {
     monH := monBottom - monTop
 
     ; curHwnd has moved to swapIdx — reposition with it still as focus
-    RepositionStrip(ws, swapIdx, monLeft, monTop, monW, monH)
+    RepositionStrip(ws, swapIdx, curMon, monLeft, monTop, monW, monH)
 }
 
 
@@ -841,7 +889,7 @@ _InitWorkspaces() {
             }
         }
         GetMonitorWorkArea(ws[1], &mL, &mT, &mR, &mB)
-        RepositionStrip(ws, targetIdx, mL, mT, mR - mL, mB - mT)
+        RepositionStrip(ws, targetIdx, hMon, mL, mT, mR - mL, mB - mT)
     }
 }
 
