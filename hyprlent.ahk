@@ -1051,8 +1051,13 @@ _OnWindowForeground(hwnd) {
     global g_workspaces, g_windowMonitor, g_monitorFocus, g_windowWidth, g_windowSizes
     if !g_windowMonitor.Has(hwnd) {
         try {
-            if !IsValidTarget(hwnd)
+            if !IsValidTarget(hwnd) {
+                ; Title may still be empty while the app is initialising.
+                ; Schedule one retry so we catch it once it's ready.
+                if WinGetTitle("ahk_id " hwnd) = ""
+                    SetTimer(() => _RetryForeground(hwnd), -500)
                 return
+            }
             hMon := GetWindowMonitor(hwnd)
         } catch {
             return
@@ -1080,6 +1085,21 @@ _OnWindowForeground(hwnd) {
         }
     }
     g_monitorFocus[g_windowMonitor[hwnd]] := hwnd
+}
+
+; One-shot retry for windows that had an empty title on first foreground event.
+; Adds to the strip and repositions only if the window is still in the foreground.
+_RetryForeground(hwnd) {
+    global g_windowMonitor
+    if g_windowMonitor.Has(hwnd)   ; already picked up by another event
+        return
+    _OnWindowForeground(hwnd)
+    try {
+        if WinGetID("A") = hwnd {
+            if _GetContext(hwnd, &ws, &wsIdx, &curMon, &mL, &mT, &mW, &mH)
+                RepositionStrip(ws, wsIdx, curMon, mL, mT, mW, mH)
+        }
+    }
 }
 
 ; Called when a window is destroyed or minimized: remove from strip and reposition.
