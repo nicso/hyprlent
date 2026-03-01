@@ -17,6 +17,7 @@
 ;
 ;  Monitor focus       (Win+Shift+Ctrl)
 ;    Win+Shift+Ctrl+R/I →  move focus to the monitor on the left / right
+;    Win+Shift+Ctrl+D/T →  move focus to the monitor above / below
 ;
 ;  Window reorder      (Win+Ctrl)
 ;    Win+Ctrl+R/I   →  swap active window one slot left / right in strip
@@ -32,6 +33,8 @@
 ; ── Monitor focus ────────────────────────────────────────────────
 ^#+SC024:: FocusMonitor("left")     ; Ergo-L R  (QWERTY J)
 ^#+SC026:: FocusMonitor("right")    ; Ergo-L I  (QWERTY L)
+^#+SC017:: FocusMonitor("up")       ; Ergo-L D  (QWERTY I)
+^#+SC025:: FocusMonitor("down")     ; Ergo-L T  (QWERTY K)
 
 ; ── Reorder ──────────────────────────────────────────────────────
 ^#SC024:: SwapWindow("left")        ; Ergo-L R  (QWERTY J)
@@ -287,13 +290,14 @@ FocusMonitor(dir) {
     }
     curMon := GetWindowMonitor(curHwnd)
 
-    ; Build a list of monitors (that have windows) sorted by work-area left edge
+    ; Build a list of monitors (that have windows) sorted by the relevant axis
+    vertical := (dir = "up" || dir = "down")
     monitors := []
     for hMon, ws in g_workspaces {
         if ws.Length = 0
             continue
         GetMonitorWorkArea(ws[1], &mL, &mT, &mR, &mB)
-        monitors.Push({ hMon: hMon, x: mL })
+        monitors.Push({ hMon: hMon, pos: vertical ? mT : mL })
     }
     if monitors.Length < 2
         return
@@ -302,7 +306,7 @@ FocusMonitor(dir) {
         i := A_Index
         loop monitors.Length - i {
             j := i + A_Index - 1
-            if monitors[j].x > monitors[j+1].x {
+            if monitors[j].pos > monitors[j+1].pos {
                 tmp := monitors[j], monitors[j] := monitors[j+1], monitors[j+1] := tmp
             }
         }
@@ -318,7 +322,7 @@ FocusMonitor(dir) {
     if curIdx = 0
         return
 
-    targetIdx := (dir = "left") ? curIdx - 1 : curIdx + 1
+    targetIdx := (dir = "left" || dir = "up") ? curIdx - 1 : curIdx + 1
     if targetIdx < 1 || targetIdx > monitors.Length
         return
 
