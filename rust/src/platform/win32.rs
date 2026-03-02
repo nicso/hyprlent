@@ -3,7 +3,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT as WINRECT, WPARAM};
-use windows::Win32::System::Console::GetConsoleWindow;
+use windows::Win32::System::Console::{GetConsoleWindow, SetConsoleCtrlHandler};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
@@ -664,6 +664,23 @@ unsafe extern "system" fn win_event_callback(
             }
         }
     }
+}
+
+// ─── Ctrl+C handler ───────────────────────────────────────────────────────────
+
+unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
+    // Post WM_QUIT to the main message loop so the cleanup path (restore_all,
+    // unhook) runs before the process exits.
+    const WM_QUIT: u32 = 0x0012;
+    let tid = MAIN_THREAD_ID.load(Ordering::Relaxed);
+    if tid != 0 {
+        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+    BOOL(1) // "handled" — don't let Windows kill the process immediately
+}
+
+pub fn setup_ctrl_handler() {
+    unsafe { let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true); }
 }
 
 // ─── Message loop ─────────────────────────────────────────────────────────────

@@ -71,6 +71,9 @@ fn main() {
         if let Ok(mut s) = app.lock() { s.apply_all_layouts(); }
     }
 
+    // ── Ctrl+C → clean exit ───────────────────────────────────────────────────
+    win32::setup_ctrl_handler();
+
     // ── Hotkeys & hooks ───────────────────────────────────────────────────────
     // WH_KEYBOARD_LL intercepts before RegisterHotKey, so our shortcuts work
     // even when another app (Xbox Game Bar, screenshot tools…) has claimed
