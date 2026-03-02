@@ -1,3 +1,4 @@
+mod config;
 mod core;
 mod platform;
 
@@ -20,12 +21,25 @@ macro_rules! log {
 }
 
 fn main() {
+    // ── Config ────────────────────────────────────────────────────────────────
+    // hyprlent.toml lives next to the executable.
+    let config_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("hyprlent.toml")))
+        .unwrap_or_else(|| std::path::PathBuf::from("hyprlent.toml"));
+    let (cfg, saved_tile_counts) = config::load(&config_path);
+    log!("=== Config ({}) ===", config_path.display());
+    log!("  tile_count_default = {}", cfg.tile_count_default);
+    for (k, v) in &saved_tile_counts {
+        log!("  tile_counts[\"{k}\"] = {v}");
+    }
+
     // ── Snapshot existing windows ─────────────────────────────────────────────
     let existing = win32::enumerate_windows();
 
     // ── Build initial state ───────────────────────────────────────────────────
     let console_hwnd = win32::get_console_window();
-    let mut state = AppState::new(console_hwnd);
+    let mut state = AppState::new(console_hwnd, cfg, config_path);
 
     // Use append (not insert_after_active) to preserve Z-order from EnumWindows
     log!("=== Initialisation ({} fenêtres) ===", existing.len());
@@ -39,6 +53,23 @@ fn main() {
             state.original_rects.insert(w.hwnd, r);
         }
         log!("  [0x{:X}] mon={hmon} \"{}\"", w.hwnd, w.title);
+    }
+
+    // Restore per-monitor tile counts from config.
+    // Build "x,y" → HMONITOR mapping from the monitors we discovered.
+    {
+        let key_to_hmon: std::collections::HashMap<String, isize> = state.carousels.keys()
+            .filter_map(|&hmon| {
+                win32::get_monitor_work_area(hmon)
+                    .map(|r| (format!("{},{}", r.x, r.y), hmon))
+            })
+            .collect();
+        for (key, &count) in &saved_tile_counts {
+            if let Some(&hmon) = key_to_hmon.get(key) {
+                log!("  restored tile_count mon={hmon} ({key}) = {count}");
+                state.tile_counts.insert(hmon, count);
+            }
+        }
     }
 
     // Set the currently focused window as active in its carousel

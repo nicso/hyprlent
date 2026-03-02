@@ -1,7 +1,9 @@
 use crate::log;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
+use crate::config::Config;
 use crate::core::carousel::Carousel;
 use crate::core::layout::compute_layout;
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
@@ -28,10 +30,14 @@ pub struct AppState {
     pub bandeaux: HashMap<isize, Vec<u64>>,
     /// Original window rects captured at first tracking — restored on exit.
     pub original_rects: HashMap<u64, crate::core::model::Rect>,
+    /// Loaded configuration (scalars like tile_count_default).
+    pub config: Config,
+    /// Path to hyprlent.toml — used by save_config().
+    pub config_path: PathBuf,
 }
 
 impl AppState {
-    pub fn new(console_hwnd: Option<u64>) -> Self {
+    pub fn new(console_hwnd: Option<u64>, config: Config, config_path: PathBuf) -> Self {
         Self {
             carousels: HashMap::new(),
             win_monitor: HashMap::new(),
@@ -42,6 +48,8 @@ impl AppState {
             border_hwnd: win32::create_border_window(),
             bandeaux: HashMap::new(),
             original_rects: HashMap::new(),
+            config,
+            config_path,
         }
     }
 
@@ -221,6 +229,7 @@ impl AppState {
         log!("tile_count mon={hmon} → {n}");
         self.tile_counts.insert(hmon, n);
         self.apply_layout(hmon);
+        self.save_config();
     }
 
     // ─── Layout ───────────────────────────────────────────────────────────────
@@ -231,7 +240,8 @@ impl AppState {
             None => { log!("apply_layout: no work area for mon={hmon}"); return; }
         };
 
-        let tile_count = self.tile_counts.get(&hmon).copied().unwrap_or(1);
+        let tile_count = self.tile_counts.get(&hmon).copied()
+            .unwrap_or(self.config.tile_count_default);
         let mode = if tile_count <= 1 { DisplayMode::Carousel }
                    else { DisplayMode::Mosaic { tile_count } };
 
@@ -326,6 +336,20 @@ impl AppState {
                 win32::set_window_pos(hwnd, rect);
             }
         }
+    }
+
+    // ─── Config persistence ───────────────────────────────────────────────────
+
+    /// Persist current tile_counts + config scalars to hyprlent.toml.
+    pub fn save_config(&self) {
+        let mut tc_by_key = HashMap::new();
+        for (&hmon, &count) in &self.tile_counts {
+            if let Some(r) = win32::get_monitor_work_area(hmon) {
+                tc_by_key.insert(format!("{},{}", r.x, r.y), count);
+            }
+        }
+        crate::config::save(&self.config_path, &self.config, &tc_by_key);
+        log!("config saved → {}", self.config_path.display());
     }
 
     // ─── Monitor focus / send ─────────────────────────────────────────────────
