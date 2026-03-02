@@ -34,6 +34,10 @@ fn main() {
         let c: &mut Carousel = state.carousels.entry(hmon).or_insert_with(Carousel::new);
         c.append(WindowId(w.hwnd));
         state.win_monitor.insert(w.hwnd, hmon);
+        // Save original rect so we can restore it on exit
+        if let Some(r) = win32::get_window_rect(w.hwnd) {
+            state.original_rects.insert(w.hwnd, r);
+        }
         log!("  [0x{:X}] mon={hmon} \"{}\"", w.hwnd, w.title);
     }
 
@@ -129,6 +133,11 @@ fn main() {
             _ => {}
         }
     });
+
+    // Restore all windows to their original position/size before we exit
+    if let Some(app) = APP.get() {
+        if let Ok(mut s) = app.lock() { s.restore_all(); }
+    }
 
     win32::unhook(hooks);
     win32::unhook_keyboard(kb_hook);

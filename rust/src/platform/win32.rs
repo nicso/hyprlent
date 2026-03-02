@@ -6,6 +6,7 @@ use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESUL
 use windows::Win32::System::Console::GetConsoleWindow;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, CreateFontIndirectW, CreateSolidBrush,
     DeleteObject, EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW,
@@ -109,10 +110,13 @@ unsafe extern "system" fn enum_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let results = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
     if unsafe { IsWindowVisible(hwnd) }.as_bool() {
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-        if ex & WS_EX_TOOLWINDOW.0 == 0 {
-            let title = window_title(hwnd);
-            if !title.is_empty() {
-                results.push(WindowInfo { hwnd: hwnd.0 as u64, title });
+        if ex & WS_EX_TOOLWINDOW.0 == 0 && !is_cloaked(hwnd) {
+            let cls = window_class(hwnd);
+            if !EXCLUDED_CLASSES.iter().any(|&c| cls == c) {
+                let title = window_title(hwnd);
+                if !title.is_empty() {
+                    results.push(WindowInfo { hwnd: hwnd.0 as u64, title });
+                }
             }
         }
     }
@@ -141,6 +145,22 @@ pub fn get_window_class_raw(raw: u64) -> String {
     window_class(to_hwnd(raw))
 }
 
+/// Returns true when DWM has "cloaked" the window — i.e. it is invisible to the
+/// user even though Win32 considers it visible. UWP apps in the background,
+/// virtual-desktop hidden windows, and certain shell hosts all set this flag.
+fn is_cloaked(hwnd: HWND) -> bool {
+    const DWMWA_CLOAKED: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(14);
+    let mut cloaked: u32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        ).is_ok() && cloaked != 0
+    }
+}
+
 // Classes that are never managed windows — system shell, desktop, taskbar, …
 const EXCLUDED_CLASSES: &[&str] = &[
     "Progman",
@@ -167,6 +187,7 @@ pub fn is_valid_window(raw: u64) -> bool {
     unsafe {
         if !IsWindowVisible(h).as_bool() { return false; }
         if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 { return false; }
+        if is_cloaked(h) { return false; }
         if window_title(h).is_empty() { return false; }
         let class = window_class(h);
         if EXCLUDED_CLASSES.iter().any(|&c| class == c) { return false; }
@@ -426,6 +447,23 @@ pub fn show_bandeau(raw: u64, rect: Rect, title: &str) {
 
 pub fn hide_bandeau(raw: u64) {
     unsafe { let _ = ShowWindow(to_hwnd(raw), SW_HIDE); }
+}
+
+/// Return the current bounding rect of a window (screen coordinates).
+pub fn get_window_rect(raw: u64) -> Option<Rect> {
+    let h = to_hwnd(raw);
+    unsafe {
+        let mut r = WINRECT::default();
+        if GetWindowRect(h, &mut r).is_ok() {
+            Some(Rect {
+                x: r.left, y: r.top,
+                width:  r.right  - r.left,
+                height: r.bottom - r.top,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 /// Move a real window off-screen preserving its current size.

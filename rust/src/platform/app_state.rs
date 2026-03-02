@@ -26,6 +26,8 @@ pub struct AppState {
     /// Per-monitor bandeau overlay pools — grown on demand, reused across layouts.
     /// Keyed by HMONITOR so monitors don't steal each other's overlays.
     pub bandeaux: HashMap<isize, Vec<u64>>,
+    /// Original window rects captured at first tracking — restored on exit.
+    pub original_rects: HashMap<u64, crate::core::model::Rect>,
 }
 
 impl AppState {
@@ -39,6 +41,7 @@ impl AppState {
             nav_target: None,
             border_hwnd: win32::create_border_window(),
             bandeaux: HashMap::new(),
+            original_rects: HashMap::new(),
         }
     }
 
@@ -71,6 +74,10 @@ impl AppState {
             let class = win32::get_window_class_raw(hwnd);
             let title = win32::get_window_title_raw(hwnd);
             log!("on_foreground NEW  0x{hwnd:X} mon={hmon} class=\"{class}\" \"{title}\"");
+            // Save original rect before we ever move it
+            if let Some(r) = win32::get_window_rect(hwnd) {
+                self.original_rects.entry(hwnd).or_insert(r);
+            }
             let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
             c.insert_after_active(WindowId(hwnd));
             self.win_monitor.insert(hwnd, hmon);
@@ -114,6 +121,7 @@ impl AppState {
     // ─── Navigation ───────────────────────────────────────────────────────────
 
     pub fn navigate_prev(&mut self) {
+        self.nav_target = None; // cancel any stuck pending navigation
         let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
         if let Some(c) = self.carousels.get_mut(&hmon) {
             c.prev();
@@ -128,6 +136,7 @@ impl AppState {
     }
 
     pub fn navigate_next(&mut self) {
+        self.nav_target = None; // cancel any stuck pending navigation
         let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
         if let Some(c) = self.carousels.get_mut(&hmon) {
             c.next();
@@ -281,6 +290,27 @@ impl AppState {
     pub fn apply_all_layouts(&mut self) {
         let hmons: Vec<isize> = self.carousels.keys().copied().collect();
         for hmon in hmons { self.apply_layout(hmon); }
+    }
+
+    /// Restore every tracked window to its original rect and hide all overlays.
+    /// Called on exit so no window is left parked or oddly sized.
+    pub fn restore_all(&mut self) {
+        // Hide border and all bandeaux first
+        if let Some(border) = self.border_hwnd {
+            win32::hide_border(border);
+        }
+        for pool in self.bandeaux.values() {
+            for &bh in pool { win32::hide_bandeau(bh); }
+        }
+        // Move every tracked window back to where it started
+        let hwnds: Vec<u64> = self.win_monitor.keys().copied().collect();
+        for hwnd in hwnds {
+            if let Some(&rect) = self.original_rects.get(&hwnd) {
+                log!("restore 0x{hwnd:X} → ({},{} {}x{})",
+                     rect.x, rect.y, rect.width, rect.height);
+                win32::set_window_pos(hwnd, rect);
+            }
+        }
     }
 
     // ─── Monitor focus / send ─────────────────────────────────────────────────
