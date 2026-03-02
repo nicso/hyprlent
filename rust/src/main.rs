@@ -1,0 +1,135 @@
+mod core;
+mod platform;
+
+use std::sync::Mutex;
+
+use crate::core::carousel::Carousel;
+use crate::core::model::{Direction, WindowId};
+use platform::app_state::{AppState, APP};
+use platform::win32::{self, *};
+
+/// Simple timestamped logger — prints to stdout, flushed immediately.
+#[macro_export]
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let msg = format!($($arg)*);
+        println!("[hypr] {msg}");
+        let _ = std::io::stdout().flush();
+    }};
+}
+
+fn main() {
+    // ── Snapshot existing windows ─────────────────────────────────────────────
+    let existing = win32::enumerate_windows();
+
+    // ── Build initial state ───────────────────────────────────────────────────
+    let console_hwnd = win32::get_console_window();
+    let mut state = AppState::new(console_hwnd);
+
+    // Use append (not insert_after_active) to preserve Z-order from EnumWindows
+    log!("=== Initialisation ({} fenêtres) ===", existing.len());
+    for w in &existing {
+        let hmon = win32::get_monitor_for_window(w.hwnd);
+        let c: &mut Carousel = state.carousels.entry(hmon).or_insert_with(Carousel::new);
+        c.append(WindowId(w.hwnd));
+        state.win_monitor.insert(w.hwnd, hmon);
+        log!("  [0x{:X}] mon={hmon} \"{}\"", w.hwnd, w.title);
+    }
+
+    // Set the currently focused window as active in its carousel
+    if let Some(focused) = win32::get_foreground_window() {
+        if let Some(&hmon) = state.win_monitor.get(&focused) {
+            if let Some(c) = state.carousels.get_mut(&hmon) {
+                c.focus(WindowId(focused));
+                log!("Focus initial : 0x{focused:X} \"{}\"",
+                     win32::get_window_title_raw(focused));
+            }
+        }
+    }
+
+    // Log initial carousel order per monitor
+    for (hmon, c) in &state.carousels {
+        log!("=== Carousel mon={hmon} ({} fenêtres, active={}) ===",
+             c.len(), c.active_index());
+        for (i, wid) in c.windows().iter().enumerate() {
+            let marker = if i == c.active_index() { " ← actif" } else { "" };
+            log!("  [{i}] 0x{:X} \"{}\"{marker}", wid.0,
+                 win32::get_window_title_raw(wid.0));
+        }
+    }
+
+    APP.set(Mutex::new(state)).ok();
+
+    // Apply initial layout
+    log!("=== Layout initial ===");
+    if let Some(app) = APP.get() {
+        if let Ok(mut s) = app.lock() { s.apply_all_layouts(); }
+    }
+
+    // ── Hotkeys & hooks ───────────────────────────────────────────────────────
+    // WH_KEYBOARD_LL intercepts before RegisterHotKey, so our shortcuts work
+    // even when another app (Xbox Game Bar, screenshot tools…) has claimed
+    // the same Win+key combination.
+    let kb_hook = win32::setup_keyboard_hook();
+    let hooks = win32::setup_hooks();
+
+    log!("=== Démarré — raccourcis actifs ===");
+    log!("  Win+Shift+[R/I]        — naviguer gauche / droite");
+    log!("  Win+Shift+[D/T]        — agrandir / rétrécir");
+    log!("  Win+Ctrl+[R/I]         — swap dans le strip");
+    log!("  Win+Alt+[R/I/D/T]      — focus monitor");
+    log!("  Win+Shift+[1-4]        — nombre de tiles");
+    log!("  Win+Shift+Q            — fermer");
+
+    // ── Message loop ──────────────────────────────────────────────────────────
+    win32::message_loop(|id| {
+        let name = match id {
+            HK_NAV_PREV   => "NAV_PREV",
+            HK_NAV_NEXT   => "NAV_NEXT",
+            HK_GROW       => "GROW",
+            HK_SHRINK     => "SHRINK",
+            HK_SWAP_LEFT  => "SWAP_LEFT",
+            HK_SWAP_RIGHT => "SWAP_RIGHT",
+            HK_CLOSE      => "CLOSE",
+            HK_TILE_1     => "TILE_1",
+            HK_TILE_2     => "TILE_2",
+            HK_TILE_3     => "TILE_3",
+            HK_TILE_4     => "TILE_4",
+            HK_MON_LEFT   => "MON_LEFT",
+            HK_MON_RIGHT  => "MON_RIGHT",
+            HK_MON_UP     => "MON_UP",
+            HK_MON_DOWN   => "MON_DOWN",
+            _             => "?",
+        };
+        log!("hotkey {name}");
+
+        let Some(app) = APP.get() else { return };
+        let Ok(mut s) = app.lock() else { return };
+        match id {
+            HK_NAV_PREV   => s.navigate_prev(),
+            HK_NAV_NEXT   => s.navigate_next(),
+            HK_GROW       => s.grow(),
+            HK_SHRINK     => s.shrink(),
+            HK_SWAP_LEFT  => s.swap_left(),
+            HK_SWAP_RIGHT => s.swap_right(),
+            HK_CLOSE      => s.close_active(),
+            HK_TILE_1     => s.set_tile_count(1),
+            HK_TILE_2     => s.set_tile_count(2),
+            HK_TILE_3     => s.set_tile_count(3),
+            HK_TILE_4     => s.set_tile_count(4),
+            HK_MON_LEFT   => s.focus_monitor(Direction::Left),
+            HK_MON_RIGHT  => s.focus_monitor(Direction::Right),
+            HK_MON_UP     => s.focus_monitor(Direction::Up),
+            HK_MON_DOWN   => s.focus_monitor(Direction::Down),
+            HK_SEND_LEFT  => s.send_to_monitor(Direction::Left),
+            HK_SEND_RIGHT => s.send_to_monitor(Direction::Right),
+            HK_SEND_UP    => s.send_to_monitor(Direction::Up),
+            HK_SEND_DOWN  => s.send_to_monitor(Direction::Down),
+            _ => {}
+        }
+    });
+
+    win32::unhook(hooks);
+    win32::unhook_keyboard(kb_hook);
+}

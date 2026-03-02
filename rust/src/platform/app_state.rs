@@ -1,0 +1,362 @@
+use crate::log;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use crate::core::carousel::Carousel;
+use crate::core::layout::compute_layout;
+use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
+use super::win32;
+
+pub static APP: OnceLock<Mutex<AppState>> = OnceLock::new();
+
+const FRAC_STEPS: &[f32] = &[1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0];
+
+pub struct AppState {
+    pub carousels: HashMap<isize, Carousel>,
+    pub win_monitor: HashMap<u64, isize>,
+    pub win_frac: HashMap<u64, f32>,
+    pub tile_counts: HashMap<isize, usize>,
+    /// HWND of our own console — never tracked.
+    pub console_hwnd: Option<u64>,
+    /// Window we're currently navigating to; spurious focus events from other
+    /// windows are ignored until this one gets focus (or is cleared).
+    pub nav_target: Option<u64>,
+    /// HWND of the border overlay window (None if creation failed).
+    pub border_hwnd: Option<u64>,
+    /// Per-monitor bandeau overlay pools — grown on demand, reused across layouts.
+    /// Keyed by HMONITOR so monitors don't steal each other's overlays.
+    pub bandeaux: HashMap<isize, Vec<u64>>,
+}
+
+impl AppState {
+    pub fn new(console_hwnd: Option<u64>) -> Self {
+        Self {
+            carousels: HashMap::new(),
+            win_monitor: HashMap::new(),
+            win_frac: HashMap::new(),
+            tile_counts: HashMap::new(),
+            console_hwnd,
+            nav_target: None,
+            border_hwnd: win32::create_border_window(),
+            bandeaux: HashMap::new(),
+        }
+    }
+
+    // ─── Event handlers ───────────────────────────────────────────────────────
+
+    pub fn on_foreground(&mut self, hwnd: u64) {
+        // Never track our own console
+        if self.console_hwnd == Some(hwnd) {
+            log!("on_foreground: ignoring console 0x{hwnd:X}");
+            return;
+        }
+
+        // During navigation: only react to the target window
+        if let Some(target) = self.nav_target {
+            if hwnd == target {
+                log!("on_foreground: navigation target reached 0x{hwnd:X}");
+                self.nav_target = None;
+                // fall through to normal processing
+            } else {
+                log!("on_foreground: ignoring spurious focus 0x{hwnd:X} (nav target=0x{target:X})");
+                return;
+            }
+        }
+
+        if !win32::is_valid_window(hwnd) { return; }
+        let hmon = win32::get_monitor_for_window(hwnd);
+
+        if !self.win_monitor.contains_key(&hwnd) {
+            // ── New window ──────────────────────────────────────────────────
+            let class = win32::get_window_class_raw(hwnd);
+            let title = win32::get_window_title_raw(hwnd);
+            log!("on_foreground NEW  0x{hwnd:X} mon={hmon} class=\"{class}\" \"{title}\"");
+            let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
+            c.insert_after_active(WindowId(hwnd));
+            self.win_monitor.insert(hwnd, hmon);
+            if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
+            self.apply_layout(hmon);
+            return;
+        }
+
+        // ── Known window ─────────────────────────────────────────────────────
+        // Skip layout if this window is already the active one on its monitor.
+        // This prevents cascading SetWindowPos calls when apps (e.g. Electron,
+        // VSCode) fire rapid internal focus events on the same HWND.
+        let already_active = self.carousels.get(&hmon)
+            .and_then(|c| c.active())
+            .map(|a| a.0 == hwnd)
+            .unwrap_or(false);
+
+        if already_active {
+            log!("on_foreground SAME 0x{hwnd:X} (skip)");
+            return;
+        }
+
+        log!("on_foreground FOCUS 0x{hwnd:X} mon={hmon} \"{}\"",
+             win32::get_window_title_raw(hwnd));
+        if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
+        self.apply_layout(hmon);
+    }
+
+    pub fn on_destroyed(&mut self, hwnd: u64) {
+        if self.nav_target == Some(hwnd) { self.nav_target = None; }
+        if let Some(hmon) = self.win_monitor.remove(&hwnd) {
+            log!("on_destroyed 0x{hwnd:X} mon={hmon}");
+            self.win_frac.remove(&hwnd);
+            if let Some(c) = self.carousels.get_mut(&hmon) {
+                c.remove(WindowId(hwnd));
+            }
+            self.apply_layout(hmon);
+        }
+    }
+
+    // ─── Navigation ───────────────────────────────────────────────────────────
+
+    pub fn navigate_prev(&mut self) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        if let Some(c) = self.carousels.get_mut(&hmon) {
+            c.prev();
+            if let Some(target) = c.active() {
+                log!("navigate_prev → 0x{:X} \"{}\"", target.0,
+                     win32::get_window_title_raw(target.0));
+                self.nav_target = Some(target.0);
+                self.apply_layout(hmon);
+                win32::set_foreground_window(target.0);
+            }
+        }
+    }
+
+    pub fn navigate_next(&mut self) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        if let Some(c) = self.carousels.get_mut(&hmon) {
+            c.next();
+            if let Some(target) = c.active() {
+                log!("navigate_next → 0x{:X} \"{}\"", target.0,
+                     win32::get_window_title_raw(target.0));
+                self.nav_target = Some(target.0);
+                self.apply_layout(hmon);
+                win32::set_foreground_window(target.0);
+            }
+        }
+    }
+
+    // ─── Reorder ─────────────────────────────────────────────────────────────
+
+    pub fn swap_left(&mut self) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        log!("swap_left mon={hmon}");
+        if let Some(c) = self.carousels.get_mut(&hmon) { c.swap_left(); }
+        self.apply_layout(hmon);
+    }
+
+    pub fn swap_right(&mut self) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        log!("swap_right mon={hmon}");
+        if let Some(c) = self.carousels.get_mut(&hmon) { c.swap_right(); }
+        self.apply_layout(hmon);
+    }
+
+    // ─── Resize ──────────────────────────────────────────────────────────────
+
+    pub fn grow(&mut self) {
+        let Some((hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        let frac = self.win_frac.get(&hwnd).copied().unwrap_or(1.0);
+        let next = FRAC_STEPS.iter().find(|&&f| f > frac + 0.01).copied().unwrap_or(1.0);
+        log!("grow 0x{hwnd:X} {frac:.2} → {next:.2}");
+        self.win_frac.insert(hwnd, next);
+        self.apply_layout(hmon);
+    }
+
+    pub fn shrink(&mut self) {
+        let Some((hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        let frac = self.win_frac.get(&hwnd).copied().unwrap_or(1.0);
+        match FRAC_STEPS.iter().rev().find(|&&f| f < frac - 0.01).copied() {
+            Some(f) => {
+                log!("shrink 0x{hwnd:X} {frac:.2} → {f:.2}");
+                self.win_frac.insert(hwnd, f);
+                self.apply_layout(hmon);
+            }
+            None => {
+                log!("shrink 0x{hwnd:X} → remove");
+                self.win_frac.remove(&hwnd);
+                self.win_monitor.remove(&hwnd);
+                if let Some(c) = self.carousels.get_mut(&hmon) {
+                    c.remove(WindowId(hwnd));
+                }
+                self.apply_layout(hmon);
+            }
+        }
+    }
+
+    // ─── Window management ────────────────────────────────────────────────────
+
+    pub fn close_active(&mut self) {
+        let Some((hwnd, _)) = self.active_hwnd_and_monitor() else { return };
+        log!("close 0x{hwnd:X}");
+        win32::close_window(hwnd);
+    }
+
+    pub fn set_tile_count(&mut self, n: usize) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        log!("tile_count mon={hmon} → {n}");
+        self.tile_counts.insert(hmon, n);
+        self.apply_layout(hmon);
+    }
+
+    // ─── Layout ───────────────────────────────────────────────────────────────
+
+    pub fn apply_layout(&mut self, hmon: isize) {
+        let screen = match win32::get_monitor_work_area(hmon) {
+            Some(r) => r,
+            None => { log!("apply_layout: no work area for mon={hmon}"); return; }
+        };
+
+        let tile_count = self.tile_counts.get(&hmon).copied().unwrap_or(1);
+        let mode = if tile_count <= 1 { DisplayMode::Carousel }
+                   else { DisplayMode::Mosaic { tile_count } };
+
+        // Compute layout while holding a borrow on carousel, then release it.
+        let (layout, active_wid) = {
+            let carousel = match self.carousels.get(&hmon) {
+                Some(c) if !c.is_empty() => c,
+                _ => return,
+            };
+            log!("apply_layout mon={hmon} screen=({},{} {}x{}) active={} n={} {:?}",
+                 screen.x, screen.y, screen.width, screen.height,
+                 carousel.active_index(), carousel.len(), mode);
+            let layout = compute_layout(carousel, screen, mode);
+            let active_wid = carousel.active();
+            (layout, active_wid)
+        };
+
+        let mut bx = 0usize; // next bandeau slot for this monitor
+        for (wid, rect) in &layout {
+            if Some(*wid) == active_wid {
+                log!("  active  0x{:X} \"{}\" ({},{} {}x{})",
+                     wid.0, win32::get_window_title_raw(wid.0),
+                     rect.x, rect.y, rect.width, rect.height);
+                win32::set_window_pos(wid.0, *rect);
+            } else {
+                let title = win32::get_window_title_raw(wid.0);
+                log!("  bandeau[{bx}] 0x{:X} \"{title}\" ({},{} {}x{})",
+                     wid.0, rect.x, rect.y, rect.width, rect.height);
+                // Grow this monitor's pool on demand
+                {
+                    let pool = self.bandeaux.entry(hmon).or_default();
+                    while pool.len() <= bx {
+                        match win32::create_bandeau_window() {
+                            Some(b) => pool.push(b),
+                            None    => break,
+                        }
+                    }
+                }
+                win32::park_window(wid.0);
+                if let Some(bh) = self.bandeaux.get(&hmon).and_then(|p| p.get(bx)).copied() {
+                    win32::show_bandeau(bh, *rect, &title);
+                }
+                bx += 1;
+            }
+        }
+
+        // Hide bandeaux from this monitor's pool that aren't needed this pass
+        if let Some(pool) = self.bandeaux.get(&hmon) {
+            for i in bx..pool.len() {
+                win32::hide_bandeau(pool[i]);
+            }
+        }
+
+        // Border overlay follows the active window
+        if let Some(border) = self.border_hwnd {
+            if let Some(active) = active_wid {
+                if let Some((_, rect)) = layout.iter().find(|(w, _)| *w == active) {
+                    win32::show_border(border, *rect);
+                }
+            } else {
+                win32::hide_border(border);
+            }
+        }
+    }
+
+    pub fn apply_all_layouts(&mut self) {
+        let hmons: Vec<isize> = self.carousels.keys().copied().collect();
+        for hmon in hmons { self.apply_layout(hmon); }
+    }
+
+    // ─── Monitor focus / send ─────────────────────────────────────────────────
+
+    pub fn focus_monitor(&mut self, dir: Direction) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        let monitors = win32::enumerate_monitors();
+        let Some(target) = find_neighbor(hmon, dir, &monitors) else {
+            log!("focus_monitor {dir:?}: no neighbour");
+            return;
+        };
+        log!("focus_monitor {dir:?}: mon={hmon} → mon={target}");
+        win32::move_cursor_to_monitor_center(target);
+        if let Some(c) = self.carousels.get(&target) {
+            if let Some(wid) = c.active() {
+                self.nav_target = Some(wid.0);
+                self.apply_layout(target);
+                win32::set_foreground_window(wid.0);
+            }
+        }
+    }
+
+    pub fn send_to_monitor(&mut self, dir: Direction) {
+        let Some((hwnd, src)) = self.active_hwnd_and_monitor() else { return };
+        let monitors = win32::enumerate_monitors();
+        let Some(dst) = find_neighbor(src, dir, &monitors) else {
+            log!("send_to_monitor {dir:?}: no neighbour");
+            return;
+        };
+        log!("send_to_monitor {dir:?}: 0x{hwnd:X} mon={src} → mon={dst}");
+
+        // Remove from source
+        self.win_monitor.remove(&hwnd);
+        if let Some(c) = self.carousels.get_mut(&src) { c.remove(WindowId(hwnd)); }
+        self.apply_layout(src);
+
+        // Insert into destination
+        let c = self.carousels.entry(dst).or_insert_with(Carousel::new);
+        c.insert_after_active(WindowId(hwnd));
+        self.win_monitor.insert(hwnd, dst);
+
+        win32::move_cursor_to_monitor_center(dst);
+        self.nav_target = Some(hwnd);
+        self.apply_layout(dst);
+        win32::set_foreground_window(hwnd);
+    }
+
+    // ─── Internal ─────────────────────────────────────────────────────────────
+
+    fn active_hwnd_and_monitor(&self) -> Option<(u64, isize)> {
+        let hwnd = win32::get_foreground_window()
+            .filter(|h| self.win_monitor.contains_key(h))?;
+        let hmon = *self.win_monitor.get(&hwnd)?;
+        Some((hwnd, hmon))
+    }
+}
+
+/// Find the closest monitor in a given direction relative to `current`.
+fn find_neighbor(current: isize, dir: Direction, monitors: &[(isize, Rect)]) -> Option<isize> {
+    use Direction::*;
+    let cur = monitors.iter().find(|(h, _)| *h == current)?.1;
+
+    monitors.iter()
+        .filter(|(h, r)| {
+            *h != current && match dir {
+                Left  => r.x + r.width  <= cur.x,
+                Right => r.x            >= cur.x + cur.width,
+                Up    => r.y + r.height <= cur.y,
+                Down  => r.y            >= cur.y + cur.height,
+            }
+        })
+        .min_by_key(|(_, r)| match dir {
+            Left  => cur.x - (r.x + r.width),
+            Right => r.x - (cur.x + cur.width),
+            Up    => cur.y - (r.y + r.height),
+            Down  => r.y - (cur.y + cur.height),
+        })
+        .map(|(h, _)| *h)
+}
