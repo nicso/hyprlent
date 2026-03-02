@@ -251,12 +251,17 @@ impl AppState {
 
         let mut bx = 0usize; // next bandeau slot for this monitor
         for (wid, rect) in &layout {
-            if Some(*wid) == active_wid {
-                log!("  active  0x{:X} \"{}\" ({},{} {}x{})",
+            let is_tile = rect.width > crate::core::layout::BANDEAU_W;
+            if is_tile {
+                // Full-size tile (active window in carousel, or any visible
+                // window in mosaic mode) — position it normally.
+                let label = if Some(*wid) == active_wid { "active " } else { "tile   " };
+                log!("  {label} 0x{:X} \"{}\" ({},{} {}x{})",
                      wid.0, win32::get_window_title_raw(wid.0),
                      rect.x, rect.y, rect.width, rect.height);
                 win32::set_window_pos(wid.0, *rect);
             } else {
+                // Bandeau strip — park the real window off-screen and show the overlay.
                 let title = win32::get_window_title_raw(wid.0);
                 log!("  bandeau[{bx}] 0x{:X} \"{title}\" ({},{} {}x{})",
                      wid.0, rect.x, rect.y, rect.width, rect.height);
