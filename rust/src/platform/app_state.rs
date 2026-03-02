@@ -121,8 +121,14 @@ impl AppState {
     // ─── Navigation ───────────────────────────────────────────────────────────
 
     pub fn navigate_prev(&mut self) {
-        self.nav_target = None; // cancel any stuck pending navigation
-        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        // Prefer nav_target's monitor: it represents our explicit intent (set
+        // by focus_monitor or a previous navigate whose focus change is still
+        // in flight).  Fall back to whatever window actually has foreground.
+        let hmon = self.nav_target
+            .and_then(|t| self.win_monitor.get(&t).copied())
+            .or_else(|| self.active_hwnd_and_monitor().map(|(_, h)| h));
+        self.nav_target = None;
+        let Some(hmon) = hmon else { return };
         if let Some(c) = self.carousels.get_mut(&hmon) {
             c.prev();
             if let Some(target) = c.active() {
@@ -136,8 +142,12 @@ impl AppState {
     }
 
     pub fn navigate_next(&mut self) {
-        self.nav_target = None; // cancel any stuck pending navigation
-        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        // Same intent-first logic as navigate_prev.
+        let hmon = self.nav_target
+            .and_then(|t| self.win_monitor.get(&t).copied())
+            .or_else(|| self.active_hwnd_and_monitor().map(|(_, h)| h));
+        self.nav_target = None;
+        let Some(hmon) = hmon else { return };
         if let Some(c) = self.carousels.get_mut(&hmon) {
             c.next();
             if let Some(target) = c.active() {
