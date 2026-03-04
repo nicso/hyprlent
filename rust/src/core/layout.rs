@@ -3,6 +3,9 @@ use super::carousel::Carousel;
 
 pub const BANDEAU_W: i32 = 40;
 pub const BANDEAU_GAP: i32 = 2;
+/// Pixel gap between consecutive bandeaux in the same vertical stack.
+/// The desktop background shows through, creating a clear visual separator.
+pub const BANDEAU_STACK_GAP: i32 = 3;
 
 /// Compute the target rect for each window given the carousel state and screen.
 /// Returns a Vec of (WindowId, Rect) in carousel order.
@@ -41,11 +44,16 @@ fn col_w(count: usize) -> i32 {
 /// `x`     — left edge of the bandeau column
 /// `count` — total number of bandeaux in this column
 /// `slot`  — 0-based index of this bandeau within the column (top → bottom)
+///
+/// Bandeaux are separated by BANDEAU_STACK_GAP pixels; those gaps are left
+/// empty so the desktop background shows through as a visual divider.
 fn bandeau_slot(screen: Rect, count: usize, slot: usize, x: i32) -> Rect {
     debug_assert!(count > 0);
-    let step = screen.height / count as i32;
-    let y    = screen.y + slot as i32 * step;
-    // Last slot gets the remaining pixels to avoid rounding gaps.
+    let gaps     = (count as i32 - 1) * BANDEAU_STACK_GAP;
+    let usable_h = screen.height - gaps;
+    let step     = usable_h / count as i32;
+    let y        = screen.y + slot as i32 * (step + BANDEAU_STACK_GAP);
+    // Last slot takes the remaining pixels to absorb integer-division rounding.
     let h = if slot + 1 == count {
         screen.y + screen.height - y
     } else {
@@ -236,12 +244,14 @@ mod tests {
         }
 
         if left > 0 {
-            assert_eq!(left_h_sum, screen.height,
-                "left bandeaux heights don't sum to screen height (n={n} active={active})");
+            let expected = screen.height - (left as i32 - 1) * BANDEAU_STACK_GAP;
+            assert_eq!(left_h_sum, expected,
+                "left bandeaux heights+gaps should cover screen height (n={n} active={active})");
         }
         if right > 0 {
-            assert_eq!(right_h_sum, screen.height,
-                "right bandeaux heights don't sum to screen height (n={n} active={active})");
+            let expected = screen.height - (right as i32 - 1) * BANDEAU_STACK_GAP;
+            assert_eq!(right_h_sum, expected,
+                "right bandeaux heights+gaps should cover screen height (n={n} active={active})");
         }
     }
 
@@ -474,13 +484,17 @@ mod tests {
                     .filter(|(_, r)| r.width == BANDEAU_W && r.x == scr.x + scr.width - BANDEAU_W)
                     .map(|(_, r)| r.height)
                     .sum();
+                let left_count  = layout.iter().filter(|(_, r)| r.width == BANDEAU_W && r.x == scr.x).count();
+                let right_count = layout.iter().filter(|(_, r)| r.width == BANDEAU_W && r.x == scr.x + scr.width - BANDEAU_W).count();
                 if left_h > 0 {
-                    assert_eq!(left_h, scr.height,
-                        "n={n} tc={tc}: left bandeau heights don't sum to screen height");
+                    let expected = scr.height - (left_count as i32 - 1) * BANDEAU_STACK_GAP;
+                    assert_eq!(left_h, expected,
+                        "n={n} tc={tc}: left bandeau heights don't cover screen");
                 }
                 if right_h > 0 {
-                    assert_eq!(right_h, scr.height,
-                        "n={n} tc={tc}: right bandeau heights don't sum to screen height");
+                    let expected = scr.height - (right_count as i32 - 1) * BANDEAU_STACK_GAP;
+                    assert_eq!(right_h, expected,
+                        "n={n} tc={tc}: right bandeau heights don't cover screen");
                 }
             }
         }
