@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT as WINRECT, WPARAM};
 use windows::Win32::System::Console::{GetConsoleWindow, SetConsoleCtrlHandler};
@@ -21,9 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows,
     GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
     GetClassNameW, GetWindowRect, IsWindowVisible, IsZoomed, LWA_COLORKEY,
-    PostMessageW, PostThreadMessageW, RegisterClassExW, SetCursorPos, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx,
+    KillTimer, PostMessageW, PostThreadMessageW, RegisterClassExW, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
     GWL_EXSTYLE, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE,
     SWP_NOZORDER, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WNDCLASSEXW, WM_CLOSE,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
@@ -277,11 +277,25 @@ pub fn set_window_pos(raw: u64, rect: Rect) {
 // Its interior is transparent (color-keyed); a 3 px border is painted in cyan.
 // This works for every window type, including borderless and Electron apps.
 
-const BORDER_W: i32 = 3;
-// COLORREF = 0x00BBGGRR (R = low byte).  Cyan = R:0 G:204 B:255 → 0x00FFCC00.
-const BORDER_COLOR: u32 = 0x00FFCC00;
 // Near-black used as transparency key (≠ border colour, unlikely in content).
-const BORDER_KEY:   u32 = 0x00010101;
+const BORDER_KEY: u32 = 0x00010101;
+
+// ─── Runtime-configurable display values ─────────────────────────────────────
+// Updated by apply_display_config(); read from wnd_procs on every WM_PAINT.
+
+static DISP_BORDER_COLOR: AtomicU32 = AtomicU32::new(0x00FFCC00);
+static DISP_BORDER_W:     AtomicI32 = AtomicI32::new(3);
+static DISP_BANDEAU_BG:   AtomicU32 = AtomicU32::new(0x00282828);
+static DISP_BANDEAU_FG:   AtomicU32 = AtomicU32::new(0x00C8C8C8);
+
+/// Apply display-related config fields to the atomic globals.
+/// Call once at startup and again whenever the TOML is hot-reloaded.
+pub fn apply_display_config(cfg: &crate::config::Config) {
+    DISP_BORDER_COLOR.store(cfg.border_color.as_bgr(),     Ordering::Relaxed);
+    DISP_BORDER_W    .store(cfg.border_width,              Ordering::Relaxed);
+    DISP_BANDEAU_BG  .store(cfg.bandeau_bg_color.as_bgr(), Ordering::Relaxed);
+    DISP_BANDEAU_FG  .store(cfg.bandeau_fg_color.as_bgr(), Ordering::Relaxed);
+}
 
 // Class name as a static wide string (null-terminated).
 static BORDER_CLASS: &[u16] = &[
@@ -353,7 +367,7 @@ unsafe extern "system" fn border_wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let w = rc.right;
             let h = rc.bottom;
-            let bw = BORDER_W;
+            let bw = DISP_BORDER_W.load(Ordering::Relaxed);
 
             // Fill interior with transparency key
             let key_brush: HBRUSH = CreateSolidBrush(COLORREF(BORDER_KEY));
@@ -361,7 +375,7 @@ unsafe extern "system" fn border_wnd_proc(
             let _ = DeleteObject(HGDIOBJ(key_brush.0));
 
             // Draw the 4 border strips
-            let bb: HBRUSH = CreateSolidBrush(COLORREF(BORDER_COLOR));
+            let bb: HBRUSH = CreateSolidBrush(COLORREF(DISP_BORDER_COLOR.load(Ordering::Relaxed)));
             FillRect(hdc, &WINRECT { left: 0,     top: 0,     right: w,   bottom: bw  }, bb);
             FillRect(hdc, &WINRECT { left: 0,     top: h-bw,  right: w,   bottom: h   }, bb);
             FillRect(hdc, &WINRECT { left: 0,     top: bw,    right: bw,  bottom: h-bw}, bb);
@@ -382,10 +396,6 @@ unsafe extern "system" fn border_wnd_proc(
 //      normal size without cluttering the visible desktop.
 //   2. Show a WS_POPUP overlay at the bandeau rect, painted with a dark
 //      background and the window title rotated 90° CCW.
-
-// COLORREF = 0x00BBGGRR.
-const BANDEAU_BG: u32 = 0x00282828; // ~#282828 dark grey
-const BANDEAU_FG: u32 = 0x00C8C8C8; // light grey text
 
 // Class name "hyprlent_bd\0" as a static wide string.
 static BANDEAU_CLASS: &[u16] = &[
@@ -502,7 +512,7 @@ unsafe extern "system" fn bandeau_wnd_proc(
             let h = rc.bottom;
 
             // Dark background
-            let bg: HBRUSH = CreateSolidBrush(COLORREF(BANDEAU_BG));
+            let bg: HBRUSH = CreateSolidBrush(COLORREF(DISP_BANDEAU_BG.load(Ordering::Relaxed)));
             FillRect(hdc, &rc, bg);
             let _ = DeleteObject(HGDIOBJ(bg.0));
 
@@ -534,7 +544,7 @@ unsafe extern "system" fn bandeau_wnd_proc(
                 let hfont: HFONT = CreateFontIndirectW(&lf);
                 let old = SelectObject(hdc, HGDIOBJ(hfont.0));
                 SetBkMode(hdc, BACKGROUND_MODE(1)); // TRANSPARENT
-                SetTextColor(hdc, COLORREF(BANDEAU_FG));
+                SetTextColor(hdc, COLORREF(DISP_BANDEAU_FG.load(Ordering::Relaxed)));
                 // With 90° CCW rotation, TextOut origin (x, y):
                 //   x = left edge of character cells (chars extend to x + font_height in screen)
                 //   y = start of baseline, text flows upward from here
@@ -685,16 +695,29 @@ pub fn setup_ctrl_handler() {
 
 // ─── Message loop ─────────────────────────────────────────────────────────────
 
-pub fn message_loop(mut on_hotkey: impl FnMut(i32)) {
+const WM_TIMER: u32 = 0x0113;
+
+pub fn message_loop(mut on_hotkey: impl FnMut(i32), mut on_timer: impl FnMut()) {
     unsafe {
+        // With hWnd=NULL the nIDEvent hint is ignored; Windows assigns its own ID.
+        // We must save and use the returned value for WM_TIMER comparison.
+        let timer_id = SetTimer(None, 0, 1000, None);
+        if timer_id == 0 {
+            eprintln!("[hypr] SetTimer failed — hot-reload disabled");
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY {
                 on_hotkey(msg.wParam.0 as i32);
+            } else if msg.message == WM_TIMER && msg.wParam.0 == timer_id {
+                on_timer();
             } else {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if timer_id != 0 {
+            let _ = KillTimer(None, timer_id);
         }
     }
 }

@@ -34,10 +34,13 @@ pub struct AppState {
     pub config: Config,
     /// Path to hyprlent.toml — used by save_config().
     pub config_path: PathBuf,
+    /// Last-known mtime of hyprlent.toml — used for hot-reload detection.
+    pub config_mtime: Option<std::time::SystemTime>,
 }
 
 impl AppState {
     pub fn new(console_hwnd: Option<u64>, config: Config, config_path: PathBuf) -> Self {
+        let config_mtime = std::fs::metadata(&config_path).and_then(|m| m.modified()).ok();
         Self {
             carousels: HashMap::new(),
             win_monitor: HashMap::new(),
@@ -50,7 +53,12 @@ impl AppState {
             original_rects: HashMap::new(),
             config,
             config_path,
+            config_mtime,
         }
+    }
+
+    fn layout_params(&self) -> crate::core::layout::LayoutParams {
+        crate::core::layout::LayoutParams::from_config(&self.config)
     }
 
     // ─── Event handlers ───────────────────────────────────────────────────────
@@ -255,14 +263,15 @@ impl AppState {
                  screen.x, screen.y, screen.width, screen.height,
                  carousel.active_index(), carousel.len(), mode);
             let layout = compute_layout(carousel, screen, mode,
-                                       self.config.bandeau_vertical_stack);
+                                       self.config.bandeau_vertical_stack,
+                                       self.layout_params());
             let active_wid = carousel.active();
             (layout, active_wid)
         };
 
         let mut bx = 0usize; // next bandeau slot for this monitor
         for (wid, rect) in &layout {
-            let is_tile = rect.width > crate::core::layout::BANDEAU_W;
+            let is_tile = rect.width > self.config.bandeau_width;
             if is_tile {
                 // Full-size tile (active window in carousel, or any visible
                 // window in mosaic mode) — position it normally.
@@ -342,7 +351,9 @@ impl AppState {
     // ─── Config persistence ───────────────────────────────────────────────────
 
     /// Persist current tile_counts + config scalars to hyprlent.toml.
-    pub fn save_config(&self) {
+    /// Also updates `config_mtime` so the hot-reload timer doesn't
+    /// re-trigger on our own write.
+    pub fn save_config(&mut self) {
         let mut tc_by_key = HashMap::new();
         for (&hmon, &count) in &self.tile_counts {
             if let Some(r) = win32::get_monitor_work_area(hmon) {
@@ -350,6 +361,10 @@ impl AppState {
             }
         }
         crate::config::save(&self.config_path, &self.config, &tc_by_key);
+        // Sync config_mtime to the just-written file so the timer doesn't
+        // fire a spurious reload on our own write.
+        self.config_mtime = std::fs::metadata(&self.config_path)
+            .and_then(|m| m.modified()).ok();
         log!("config saved → {}", self.config_path.display());
     }
 
@@ -396,6 +411,29 @@ impl AppState {
         self.nav_target = Some(hwnd);
         self.apply_layout(dst);
         win32::set_foreground_window(hwnd);
+    }
+
+    // ─── Hot reload ───────────────────────────────────────────────────────────
+
+    /// Called on a timer tick; reloads config if the TOML file has changed.
+    /// [tile_counts] is NOT hot-reloaded — runtime state set by hotkey.
+    pub fn try_reload_config(&mut self) {
+        let mtime = std::fs::metadata(&self.config_path)
+            .and_then(|m| m.modified()).ok();
+        if mtime == self.config_mtime { return; }
+        if mtime < self.config_mtime {
+            // File was replaced with an older copy; update stored mtime, no reload.
+            self.config_mtime = mtime;
+            return;
+        }
+        // mtime > config_mtime: file was modified after last known write
+        log!("config changed (path={})", self.config_path.display());
+        self.config_mtime = mtime;
+        let (new_cfg, _) = crate::config::load(&self.config_path);
+        self.config = new_cfg;
+        super::win32::apply_display_config(&self.config);
+        self.apply_all_layouts();
+        log!("config hot-reloaded");
     }
 
     // ─── Internal ─────────────────────────────────────────────────────────────

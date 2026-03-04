@@ -1,7 +1,41 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+// ─── HexColor ─────────────────────────────────────────────────────────────────
+
+/// A Win32 COLORREF stored as BGR internally; serializes as `"#RRGGBB"` in TOML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HexColor(pub u32); // Win32 BGR
+
+impl HexColor {
+    pub fn as_bgr(self) -> u32 { self.0 }
+
+    fn from_rgb_str(s: &str) -> Option<Self> {
+        let s = s.trim_start_matches('#');
+        let rgb = u32::from_str_radix(s, 16).ok()?;
+        let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+        Some(Self(b << 16 | g << 8 | r))
+    }
+}
+
+impl Serialize for HexColor {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let r = self.0 & 0xFF;
+        let g = (self.0 >> 8) & 0xFF;
+        let b = (self.0 >> 16) & 0xFF;
+        s.serialize_str(&format!("#{:02X}{:02X}{:02X}", r, g, b))
+    }
+}
+
+impl<'de> Deserialize<'de> for HexColor {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        HexColor::from_rgb_str(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid color: {s}")))
+    }
+}
 
 // ─── Public config struct ─────────────────────────────────────────────────────
 
@@ -11,21 +45,56 @@ pub struct Config {
     /// override has been set).
     #[serde(default = "default_tile_count")]
     pub tile_count_default: usize,
-    /// When true (default), all bandeaux on the same side share one 40px
-    /// column and are stacked vertically.  When false, each bandeau gets its
-    /// own 40px column (old horizontal behaviour).
+    /// When true (default), all strips on the same side share one column and
+    /// are stacked vertically.  When false, each strip gets its own column
+    /// (classic behaviour; main window shrinks with each extra strip).
     #[serde(default = "default_true")]
-    pub bandeau_vertical_stack: bool,
+    pub strip_vertical_stack: bool,
+
+    #[serde(default = "default_strip_width")]
+    pub strip_width: i32,
+
+    #[serde(default = "default_strip_gap")]
+    pub strip_gap: i32,
+
+    #[serde(default = "default_strip_stack_gap")]
+    pub strip_stack_gap: i32,
+
+    #[serde(default = "default_border_color")]
+    pub border_color: HexColor,
+
+    #[serde(default = "default_border_width")]
+    pub border_width: i32,
+
+    #[serde(default = "default_strip_bg")]
+    pub strip_bg_color: HexColor,
+
+    #[serde(default = "default_strip_fg")]
+    pub strip_fg_color: HexColor,
 }
 
-fn default_tile_count() -> usize { 1 }
-fn default_true() -> bool { true }
+fn default_tile_count()    -> usize    { 1 }
+fn default_true()          -> bool     { true }
+fn default_strip_width()   -> i32      { 40 }
+fn default_strip_gap()     -> i32      { 2 }
+fn default_strip_stack_gap() -> i32    { 3 }
+fn default_border_color()  -> HexColor { HexColor::from_rgb_str("#FFCC00").unwrap() }
+fn default_border_width()  -> i32      { 3 }
+fn default_strip_bg()      -> HexColor { HexColor::from_rgb_str("#282828").unwrap() }
+fn default_strip_fg()      -> HexColor { HexColor::from_rgb_str("#C8C8C8").unwrap() }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            tile_count_default: default_tile_count(),
-            bandeau_vertical_stack: default_true(),
+            tile_count_default:  default_tile_count(),
+            strip_vertical_stack: default_true(),
+            strip_width:         default_strip_width(),
+            strip_gap:           default_strip_gap(),
+            strip_stack_gap:     default_strip_stack_gap(),
+            border_color:        default_border_color(),
+            border_width:        default_border_width(),
+            strip_bg_color:      default_strip_bg(),
+            strip_fg_color:      default_strip_fg(),
         }
     }
 }

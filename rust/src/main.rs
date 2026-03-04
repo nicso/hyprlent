@@ -96,6 +96,16 @@ fn main() {
 
     APP.set(Mutex::new(state)).ok();
 
+    // Persist config immediately so the TOML always contains all fields
+    if let Some(app) = APP.get() {
+        if let Ok(mut s) = app.lock() { s.save_config(); }
+    }
+
+    // Apply display config (border/bandeau colours & sizes) from loaded config
+    if let Some(app) = APP.get() {
+        if let Ok(s) = app.lock() { win32::apply_display_config(&s.config); }
+    }
+
     // Apply initial layout
     log!("=== Layout initial ===");
     if let Some(app) = APP.get() {
@@ -122,6 +132,7 @@ fn main() {
 
     // ── Message loop ──────────────────────────────────────────────────────────
     win32::message_loop(|id| {
+        // hotkey handler (below)
         let name = match id {
             HK_NAV_PREV   => "NAV_PREV",
             HK_NAV_NEXT   => "NAV_NEXT",
@@ -166,6 +177,10 @@ fn main() {
             HK_SEND_DOWN  => s.send_to_monitor(Direction::Down),
             _ => {}
         }
+    }, || {
+        let Some(app) = APP.get() else { return };
+        let Ok(mut s) = app.lock() else { return };
+        s.try_reload_config();
     });
 
     // Restore all windows to their original position/size before we exit

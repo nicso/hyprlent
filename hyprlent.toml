@@ -1,0 +1,15 @@
+﻿[config]
+anim_duration = 120
+bandeau_width = 40
+border_color_active = "00FFCC33"
+excluded_classes = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow"]
+excluded_exes = []
+split_frac_default = 0.60
+tile_count_default = 3
+
+[tile_counts]
+"0,0" = 2
+
+[window_sizes]
+dopus.exe = 0.50
+sublime_text.exe = 0.67
