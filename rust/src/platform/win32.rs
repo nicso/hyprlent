@@ -283,18 +283,22 @@ const BORDER_KEY: u32 = 0x00010101;
 // ─── Runtime-configurable display values ─────────────────────────────────────
 // Updated by apply_display_config(); read from wnd_procs on every WM_PAINT.
 
-static DISP_BORDER_COLOR: AtomicU32 = AtomicU32::new(0x00FFCC00);
-static DISP_BORDER_W:     AtomicI32 = AtomicI32::new(3);
-static DISP_BANDEAU_BG:   AtomicU32 = AtomicU32::new(0x00282828);
-static DISP_BANDEAU_FG:   AtomicU32 = AtomicU32::new(0x00C8C8C8);
+static DISP_BORDER_COLOR:       AtomicU32 = AtomicU32::new(0x00FFCC00);
+static DISP_BORDER_W:           AtomicI32 = AtomicI32::new(3);
+static DISP_STRIP_BORDER_COLOR: AtomicU32 = AtomicU32::new(0x00FFCC00);
+static DISP_STRIP_BORDER_W:     AtomicI32 = AtomicI32::new(1);
+static DISP_STRIP_BG:           AtomicU32 = AtomicU32::new(0x00282828);
+static DISP_STRIP_FG:           AtomicU32 = AtomicU32::new(0x00C8C8C8);
 
 /// Apply display-related config fields to the atomic globals.
 /// Call once at startup and again whenever the TOML is hot-reloaded.
 pub fn apply_display_config(cfg: &crate::config::Config) {
-    DISP_BORDER_COLOR.store(cfg.border_color.as_bgr(),     Ordering::Relaxed);
-    DISP_BORDER_W    .store(cfg.border_width,              Ordering::Relaxed);
-    DISP_BANDEAU_BG  .store(cfg.bandeau_bg_color.as_bgr(), Ordering::Relaxed);
-    DISP_BANDEAU_FG  .store(cfg.bandeau_fg_color.as_bgr(), Ordering::Relaxed);
+    DISP_BORDER_COLOR      .store(cfg.border_color.as_bgr(),       Ordering::Relaxed);
+    DISP_BORDER_W          .store(cfg.border_width,                Ordering::Relaxed);
+    DISP_STRIP_BORDER_COLOR.store(cfg.strip_border_color.as_bgr(), Ordering::Relaxed);
+    DISP_STRIP_BORDER_W    .store(cfg.strip_border_width,          Ordering::Relaxed);
+    DISP_STRIP_BG          .store(cfg.strip_bg_color.as_bgr(),     Ordering::Relaxed);
+    DISP_STRIP_FG          .store(cfg.strip_fg_color.as_bgr(),     Ordering::Relaxed);
 }
 
 // Class name as a static wide string (null-terminated).
@@ -389,46 +393,46 @@ unsafe extern "system" fn border_wnd_proc(
     }
 }
 
-// ─── Bandeau overlay windows ──────────────────────────────────────────────────
+// ─── Strip overlay windows ────────────────────────────────────────────────────
 //
 // For each non-active window we:
 //   1. Park the real window off-screen (−32000, −32000) so it renders at a
 //      normal size without cluttering the visible desktop.
-//   2. Show a WS_POPUP overlay at the bandeau rect, painted with a dark
-//      background and the window title rotated 90° CCW.
+//   2. Show a WS_POPUP overlay at the strip rect, painted with a dark
+//      background, a border, and the window title rotated 90° CCW.
 
-// Class name "hyprlent_bd\0" as a static wide string.
-static BANDEAU_CLASS: &[u16] = &[
+// Class name "hyprlent_st\0" as a static wide string.
+static STRIP_CLASS: &[u16] = &[
     b'h' as u16, b'y' as u16, b'p' as u16, b'r' as u16, b'l' as u16,
-    b'e' as u16, b'n' as u16, b't' as u16, b'_' as u16, b'b' as u16,
-    b'd' as u16, 0,
+    b'e' as u16, b'n' as u16, b't' as u16, b'_' as u16, b's' as u16,
+    b't' as u16, 0,
 ];
 
-static BANDEAU_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
-/// Maps bandeau overlay HWND → window title to display.
-static BANDEAU_TITLES: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+static STRIP_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+/// Maps strip overlay HWND → window title to display.
+static STRIP_TITLES: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
 
-fn ensure_bandeau_class() {
-    BANDEAU_CLASS_REGISTERED.get_or_init(|| unsafe {
+fn ensure_strip_class() {
+    STRIP_CLASS_REGISTERED.get_or_init(|| unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(bandeau_wnd_proc),
+            lpfnWndProc: Some(strip_wnd_proc),
             hInstance: hinstance,
-            lpszClassName: windows::core::PCWSTR(BANDEAU_CLASS.as_ptr()),
+            lpszClassName: windows::core::PCWSTR(STRIP_CLASS.as_ptr()),
             ..Default::default()
         };
         RegisterClassExW(&wc);
     });
 }
 
-pub fn create_bandeau_window() -> Option<u64> {
-    ensure_bandeau_class();
+pub fn create_strip_window() -> Option<u64> {
+    ensure_strip_class();
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            windows::core::PCWSTR(BANDEAU_CLASS.as_ptr()),
+            windows::core::PCWSTR(STRIP_CLASS.as_ptr()),
             windows::core::PCWSTR::null(),
             WS_POPUP,
             0, 0, 1, 1,
@@ -438,9 +442,9 @@ pub fn create_bandeau_window() -> Option<u64> {
     }
 }
 
-pub fn show_bandeau(raw: u64, rect: Rect, title: &str) {
+pub fn show_strip(raw: u64, rect: Rect, title: &str) {
     let h = to_hwnd(raw);
-    BANDEAU_TITLES
+    STRIP_TITLES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock().unwrap()
         .insert(raw, title.to_string());
@@ -455,7 +459,7 @@ pub fn show_bandeau(raw: u64, rect: Rect, title: &str) {
     }
 }
 
-pub fn hide_bandeau(raw: u64) {
+pub fn hide_strip(raw: u64) {
     unsafe { let _ = ShowWindow(to_hwnd(raw), SW_HIDE); }
 }
 
@@ -496,7 +500,7 @@ pub fn park_window(raw: u64) {
 }
 
 
-unsafe extern "system" fn bandeau_wnd_proc(
+unsafe extern "system" fn strip_wnd_proc(
     hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
 ) -> LRESULT {
     const WM_PAINT:      u32 = 0x000F;
@@ -512,12 +516,23 @@ unsafe extern "system" fn bandeau_wnd_proc(
             let h = rc.bottom;
 
             // Dark background
-            let bg: HBRUSH = CreateSolidBrush(COLORREF(DISP_BANDEAU_BG.load(Ordering::Relaxed)));
+            let bg: HBRUSH = CreateSolidBrush(COLORREF(DISP_STRIP_BG.load(Ordering::Relaxed)));
             FillRect(hdc, &rc, bg);
             let _ = DeleteObject(HGDIOBJ(bg.0));
 
+            // Border
+            let bw = DISP_STRIP_BORDER_W.load(Ordering::Relaxed);
+            if bw > 0 {
+                let bb: HBRUSH = CreateSolidBrush(COLORREF(DISP_STRIP_BORDER_COLOR.load(Ordering::Relaxed)));
+                FillRect(hdc, &WINRECT { left: 0,    top: 0,    right: w,   bottom: bw  }, bb);
+                FillRect(hdc, &WINRECT { left: 0,    top: h-bw, right: w,   bottom: h   }, bb);
+                FillRect(hdc, &WINRECT { left: 0,    top: bw,   right: bw,  bottom: h-bw}, bb);
+                FillRect(hdc, &WINRECT { left: w-bw, top: bw,   right: w,   bottom: h-bw}, bb);
+                let _ = DeleteObject(HGDIOBJ(bb.0));
+            }
+
             // Retrieve stored title
-            let title = BANDEAU_TITLES
+            let title = STRIP_TITLES
                 .get()
                 .and_then(|m| m.lock().ok())
                 .and_then(|g| g.get(&(hwnd.0 as u64)).cloned())
@@ -544,11 +559,11 @@ unsafe extern "system" fn bandeau_wnd_proc(
                 let hfont: HFONT = CreateFontIndirectW(&lf);
                 let old = SelectObject(hdc, HGDIOBJ(hfont.0));
                 SetBkMode(hdc, BACKGROUND_MODE(1)); // TRANSPARENT
-                SetTextColor(hdc, COLORREF(DISP_BANDEAU_FG.load(Ordering::Relaxed)));
+                SetTextColor(hdc, COLORREF(DISP_STRIP_FG.load(Ordering::Relaxed)));
                 // With 90° CCW rotation, TextOut origin (x, y):
                 //   x = left edge of character cells (chars extend to x + font_height in screen)
                 //   y = start of baseline, text flows upward from here
-                // x=2 → chars span [2, 2+14] ≈ centred in a 40px bandeau
+                // x=2 → chars span [2, 2+14] ≈ centred in a 40px strip
                 // y=h-4 → baseline anchored 4px from the bottom; text flows upward
                 let text_w: Vec<u16> = title.encode_utf16().collect();
                 let _ = TextOutW(hdc, 2, h - 4, &text_w);

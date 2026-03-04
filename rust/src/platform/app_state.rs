@@ -25,9 +25,9 @@ pub struct AppState {
     pub nav_target: Option<u64>,
     /// HWND of the border overlay window (None if creation failed).
     pub border_hwnd: Option<u64>,
-    /// Per-monitor bandeau overlay pools — grown on demand, reused across layouts.
+    /// Per-monitor strip overlay pools — grown on demand, reused across layouts.
     /// Keyed by HMONITOR so monitors don't steal each other's overlays.
-    pub bandeaux: HashMap<isize, Vec<u64>>,
+    pub strips: HashMap<isize, Vec<u64>>,
     /// Original window rects captured at first tracking — restored on exit.
     pub original_rects: HashMap<u64, crate::core::model::Rect>,
     /// Loaded configuration (scalars like tile_count_default).
@@ -49,7 +49,7 @@ impl AppState {
             console_hwnd,
             nav_target: None,
             border_hwnd: win32::create_border_window(),
-            bandeaux: HashMap::new(),
+            strips: HashMap::new(),
             original_rects: HashMap::new(),
             config,
             config_path,
@@ -263,15 +263,15 @@ impl AppState {
                  screen.x, screen.y, screen.width, screen.height,
                  carousel.active_index(), carousel.len(), mode);
             let layout = compute_layout(carousel, screen, mode,
-                                       self.config.bandeau_vertical_stack,
+                                       self.config.strip_vertical_stack,
                                        self.layout_params());
             let active_wid = carousel.active();
             (layout, active_wid)
         };
 
-        let mut bx = 0usize; // next bandeau slot for this monitor
+        let mut bx = 0usize; // next strip slot for this monitor
         for (wid, rect) in &layout {
-            let is_tile = rect.width > self.config.bandeau_width;
+            let is_tile = rect.width > self.config.strip_width;
             if is_tile {
                 // Full-size tile (active window in carousel, or any visible
                 // window in mosaic mode) — position it normally.
@@ -281,32 +281,32 @@ impl AppState {
                      rect.x, rect.y, rect.width, rect.height);
                 win32::set_window_pos(wid.0, *rect);
             } else {
-                // Bandeau strip — park the real window off-screen and show the overlay.
+                // Strip — park the real window off-screen and show the overlay.
                 let title = win32::get_window_title_raw(wid.0);
-                log!("  bandeau[{bx}] 0x{:X} \"{title}\" ({},{} {}x{})",
+                log!("  strip[{bx}] 0x{:X} \"{title}\" ({},{} {}x{})",
                      wid.0, rect.x, rect.y, rect.width, rect.height);
                 // Grow this monitor's pool on demand
                 {
-                    let pool = self.bandeaux.entry(hmon).or_default();
+                    let pool = self.strips.entry(hmon).or_default();
                     while pool.len() <= bx {
-                        match win32::create_bandeau_window() {
+                        match win32::create_strip_window() {
                             Some(b) => pool.push(b),
                             None    => break,
                         }
                     }
                 }
                 win32::park_window(wid.0);
-                if let Some(bh) = self.bandeaux.get(&hmon).and_then(|p| p.get(bx)).copied() {
-                    win32::show_bandeau(bh, *rect, &title);
+                if let Some(bh) = self.strips.get(&hmon).and_then(|p| p.get(bx)).copied() {
+                    win32::show_strip(bh, *rect, &title);
                 }
                 bx += 1;
             }
         }
 
-        // Hide bandeaux from this monitor's pool that aren't needed this pass
-        if let Some(pool) = self.bandeaux.get(&hmon) {
+        // Hide strips from this monitor's pool that aren't needed this pass
+        if let Some(pool) = self.strips.get(&hmon) {
             for i in bx..pool.len() {
-                win32::hide_bandeau(pool[i]);
+                win32::hide_strip(pool[i]);
             }
         }
 
@@ -330,12 +330,12 @@ impl AppState {
     /// Restore every tracked window to its original rect and hide all overlays.
     /// Called on exit so no window is left parked or oddly sized.
     pub fn restore_all(&mut self) {
-        // Hide border and all bandeaux first
+        // Hide border and all strips first
         if let Some(border) = self.border_hwnd {
             win32::hide_border(border);
         }
-        for pool in self.bandeaux.values() {
-            for &bh in pool { win32::hide_bandeau(bh); }
+        for pool in self.strips.values() {
+            for &bh in pool { win32::hide_strip(bh); }
         }
         // Move every tracked window back to where it started
         let hwnds: Vec<u64> = self.win_monitor.keys().copied().collect();

@@ -1,27 +1,27 @@
 use super::model::{DisplayMode, Rect, WindowId};
 use super::carousel::Carousel;
 
-pub const BANDEAU_W: i32 = 40;
-pub const BANDEAU_GAP: i32 = 2;
-/// Pixel gap between consecutive bandeaux in the same vertical stack.
+pub const STRIP_W: i32 = 40;
+pub const STRIP_GAP: i32 = 2;
+/// Pixel gap between consecutive strips in the same vertical stack.
 /// The desktop background shows through, creating a clear visual separator.
-pub const BANDEAU_STACK_GAP: i32 = 3;
+pub const STRIP_STACK_GAP: i32 = 3;
 
 // ─── LayoutParams ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutParams {
-    pub bandeau_w:         i32,
-    pub bandeau_gap:       i32,
-    pub bandeau_stack_gap: i32,
+    pub strip_w:         i32,
+    pub strip_gap:       i32,
+    pub strip_stack_gap: i32,
 }
 
 impl Default for LayoutParams {
     fn default() -> Self {
         Self {
-            bandeau_w:         BANDEAU_W,
-            bandeau_gap:       BANDEAU_GAP,
-            bandeau_stack_gap: BANDEAU_STACK_GAP,
+            strip_w:         STRIP_W,
+            strip_gap:       STRIP_GAP,
+            strip_stack_gap: STRIP_STACK_GAP,
         }
     }
 }
@@ -29,9 +29,9 @@ impl Default for LayoutParams {
 impl LayoutParams {
     pub fn from_config(cfg: &crate::config::Config) -> Self {
         Self {
-            bandeau_w:         cfg.bandeau_width,
-            bandeau_gap:       cfg.bandeau_gap,
-            bandeau_stack_gap: cfg.bandeau_stack_gap,
+            strip_w:         cfg.strip_width,
+            strip_gap:       cfg.strip_gap,
+            strip_stack_gap: cfg.strip_stack_gap,
         }
     }
 }
@@ -41,11 +41,11 @@ impl LayoutParams {
 /// Compute the target rect for each window given the carousel state and screen.
 /// Returns a Vec of (WindowId, Rect) in carousel order.
 ///
-/// `vertical_stack` controls the bandeau layout strategy:
-///   - true  → all bandeaux on one side share a single column, stacked
+/// `vertical_stack` controls the strip layout strategy:
+///   - true  → all strips on one side share a single column, stacked
 ///             vertically (constant main-window width regardless of count).
-///   - false → each bandeau gets its own column placed horizontally
-///             (classic behaviour; main window shrinks with each extra bandeau).
+///   - false → each strip gets its own column placed horizontally
+///             (classic behaviour; main window shrinks with each extra strip).
 pub fn compute_layout(
     carousel: &Carousel,
     screen: Rect,
@@ -79,39 +79,39 @@ pub fn compute_layout(
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
-/// Width reserved on one side when there is at least one bandeau there.
-/// The column itself is `params.bandeau_w` wide; `params.bandeau_gap` separates
+/// Width reserved on one side when there is at least one strip there.
+/// The column itself is `params.strip_w` wide; `params.strip_gap` separates
 /// it from the main (tile) area.
 #[inline]
 fn col_w(count: usize, params: LayoutParams) -> i32 {
-    if count > 0 { params.bandeau_w + params.bandeau_gap } else { 0 }
+    if count > 0 { params.strip_w + params.strip_gap } else { 0 }
 }
 
-/// Compute the rect for one bandeau in a vertical stack.
-/// `x`     — left edge of the bandeau column
-/// `count` — total number of bandeaux in this column
-/// `slot`  — 0-based index of this bandeau within the column (top → bottom)
+/// Compute the rect for one strip in a vertical stack.
+/// `x`     — left edge of the strip column
+/// `count` — total number of strips in this column
+/// `slot`  — 0-based index of this strip within the column (top → bottom)
 ///
-/// Bandeaux are separated by `params.bandeau_stack_gap` pixels; those gaps
+/// Strips are separated by `params.strip_stack_gap` pixels; those gaps
 /// are left empty so the desktop background shows through as a visual divider.
-fn bandeau_slot(screen: Rect, count: usize, slot: usize, x: i32, params: LayoutParams) -> Rect {
+fn strip_slot(screen: Rect, count: usize, slot: usize, x: i32, params: LayoutParams) -> Rect {
     debug_assert!(count > 0);
-    let gaps     = (count as i32 - 1) * params.bandeau_stack_gap;
+    let gaps     = (count as i32 - 1) * params.strip_stack_gap;
     let usable_h = screen.height - gaps;
     let step     = usable_h / count as i32;
-    let y        = screen.y + slot as i32 * (step + params.bandeau_stack_gap);
+    let y        = screen.y + slot as i32 * (step + params.strip_stack_gap);
     // Last slot takes the remaining pixels to absorb integer-division rounding.
     let h = if slot + 1 == count {
         screen.y + screen.height - y
     } else {
         step
     };
-    Rect::new(x, y, params.bandeau_w, h)
+    Rect::new(x, y, params.strip_w, h)
 }
 
 // ─── Carousel layout ──────────────────────────────────────────────────────────
 
-/// One column per side, bandeaux stacked vertically within it.
+/// One column per side, strips stacked vertically within it.
 fn layout_carousel_stacked(
     windows: &[WindowId], active: usize, screen: Rect, params: LayoutParams,
 ) -> Vec<(WindowId, Rect)> {
@@ -124,7 +124,7 @@ fn layout_carousel_stacked(
     let main_w  = screen.width - left_w - right_w;
     let main_x  = screen.x + left_w;
     // Right column starts after the main area + the gap that is part of right_w
-    let right_x = main_x + main_w + params.bandeau_gap;
+    let right_x = main_x + main_w + params.strip_gap;
 
     let mut result     = Vec::with_capacity(n);
     let mut left_slot  = 0usize;
@@ -134,11 +134,11 @@ fn layout_carousel_stacked(
         let rect = if i == active {
             Rect::new(main_x, screen.y, main_w, screen.height)
         } else if i < active {
-            let r = bandeau_slot(screen, left_count, left_slot, screen.x, params);
+            let r = strip_slot(screen, left_count, left_slot, screen.x, params);
             left_slot += 1;
             r
         } else {
-            let r = bandeau_slot(screen, right_count, right_slot, right_x, params);
+            let r = strip_slot(screen, right_count, right_slot, right_x, params);
             right_slot += 1;
             r
         };
@@ -148,14 +148,14 @@ fn layout_carousel_stacked(
     result
 }
 
-/// One column per bandeau, placed horizontally — classic behaviour.
+/// One column per strip, placed horizontally — classic behaviour.
 fn layout_carousel_horizontal(
     windows: &[WindowId], active: usize, screen: Rect, params: LayoutParams,
 ) -> Vec<(WindowId, Rect)> {
     let n = windows.len();
     let left_count  = active;
     let right_count = n - active - 1;
-    let step        = params.bandeau_w + params.bandeau_gap;
+    let step        = params.strip_w + params.strip_gap;
     let main_w = screen.width - (left_count + right_count) as i32 * step;
     let main_x = screen.x + left_count as i32 * step;
 
@@ -164,14 +164,14 @@ fn layout_carousel_horizontal(
         let rect = if i == active {
             Rect::new(main_x, screen.y, main_w, screen.height)
         } else if i < active {
-            // Closest to active → rightmost left bandeau
+            // Closest to active → rightmost left strip
             let slot = (active - 1 - i) as i32;
             let bx   = main_x - (slot + 1) * step;
-            Rect::new(screen.x + bx.max(0) - screen.x, screen.y, params.bandeau_w, screen.height)
+            Rect::new(screen.x + bx.max(0) - screen.x, screen.y, params.strip_w, screen.height)
         } else {
             let slot = (i - active - 1) as i32;
-            let bx   = main_x + main_w + params.bandeau_gap + slot * step;
-            Rect::new(bx, screen.y, params.bandeau_w, screen.height)
+            let bx   = main_x + main_w + params.strip_gap + slot * step;
+            Rect::new(bx, screen.y, params.strip_w, screen.height)
         };
         result.push((wid, rect));
     }
@@ -180,7 +180,7 @@ fn layout_carousel_horizontal(
 
 // ─── Mosaic layout ────────────────────────────────────────────────────────────
 
-/// One column per side, bandeaux stacked vertically within it.
+/// One column per side, strips stacked vertically within it.
 fn layout_mosaic_stacked(
     windows: &[WindowId],
     active: usize,
@@ -196,14 +196,14 @@ fn layout_mosaic_stacked(
     let vp_end   = (vp_start + tile_count).min(n);
     let visible: Vec<usize> = (vp_start..vp_end).collect();
 
-    let left_bandeaux  = vp_start;
-    let right_bandeaux = n - vp_end;
+    let left_strips  = vp_start;
+    let right_strips = n - vp_end;
 
-    let left_w  = col_w(left_bandeaux,  params);
-    let right_w = col_w(right_bandeaux, params);
+    let left_w  = col_w(left_strips,  params);
+    let right_w = col_w(right_strips, params);
     let tile_area_w = screen.width - left_w - right_w;
     let tile_area_x = screen.x + left_w;
-    let right_x     = tile_area_x + tile_area_w + params.bandeau_gap;
+    let right_x     = tile_area_x + tile_area_w + params.strip_gap;
 
     // Active window gets 60% of tile area when siblings are present; 100% otherwise.
     let others_count = (visible.len() as i32 - 1).max(0);
@@ -231,11 +231,11 @@ fn layout_mosaic_stacked(
         let rect = if let Some(&(_, r)) = tile_rects.iter().find(|&&(vi, _)| vi == i) {
             r
         } else if i < vp_start {
-            let r = bandeau_slot(screen, left_bandeaux, left_slot, screen.x, params);
+            let r = strip_slot(screen, left_strips, left_slot, screen.x, params);
             left_slot += 1;
             r
         } else {
-            let r = bandeau_slot(screen, right_bandeaux, right_slot, right_x, params);
+            let r = strip_slot(screen, right_strips, right_slot, right_x, params);
             right_slot += 1;
             r
         };
@@ -245,7 +245,7 @@ fn layout_mosaic_stacked(
     result
 }
 
-/// One column per bandeau, placed horizontally — classic behaviour.
+/// One column per strip, placed horizontally — classic behaviour.
 fn layout_mosaic_horizontal(
     windows: &[WindowId],
     active: usize,
@@ -260,12 +260,12 @@ fn layout_mosaic_horizontal(
     let vp_end   = (vp_start + tile_count).min(n);
     let visible: Vec<usize> = (vp_start..vp_end).collect();
 
-    let left_bandeaux  = vp_start;
-    let right_bandeaux = n - vp_end;
-    let step = params.bandeau_w + params.bandeau_gap;
+    let left_strips  = vp_start;
+    let right_strips = n - vp_end;
+    let step = params.strip_w + params.strip_gap;
 
-    let left_w      = left_bandeaux  as i32 * step;
-    let right_w     = right_bandeaux as i32 * step;
+    let left_w      = left_strips  as i32 * step;
+    let right_w     = right_strips as i32 * step;
     let tile_area_w = screen.width - left_w - right_w;
     let tile_area_x = screen.x + left_w;
 
@@ -292,11 +292,11 @@ fn layout_mosaic_horizontal(
         } else if i < vp_start {
             let slot = (vp_start - 1 - i) as i32;
             let bx   = tile_area_x - (slot + 1) * step;
-            Rect::new(screen.x + bx.max(0) - screen.x, screen.y, params.bandeau_w, screen.height)
+            Rect::new(screen.x + bx.max(0) - screen.x, screen.y, params.strip_w, screen.height)
         } else {
             let slot = (i - vp_end) as i32;
             let bx   = tile_area_x + tile_area_w + slot * step;
-            Rect::new(bx, screen.y, params.bandeau_w, screen.height)
+            Rect::new(bx, screen.y, params.strip_w, screen.height)
         };
         result.push((wid, rect));
     }
@@ -331,20 +331,20 @@ mod tests {
         c
     }
 
-    /// Structural invariants for a carousel layout with vertical bandeau stacking:
+    /// Structural invariants for a carousel layout with vertical strip stacking:
     ///
     /// Active window:
     ///   - x  == screen.x + col_w(left_count)
     ///   - w  == screen.width − col_w(left) − col_w(right)
     ///   - y  == screen.y, h == screen.height
     ///
-    /// Left bandeaux (indices 0..active):
-    ///   - x == screen.x, w == BANDEAU_W
+    /// Left strips (indices 0..active):
+    ///   - x == screen.x, w == STRIP_W
     ///   - y in [screen.y, screen.y + screen.height), h > 0
     ///   - together they tile the full height (checked via sum)
     ///
-    /// Right bandeaux (indices active+1..n):
-    ///   - x == screen.x + screen.width − BANDEAU_W, w == BANDEAU_W
+    /// Right strips (indices active+1..n):
+    ///   - x == screen.x + screen.width − STRIP_W, w == STRIP_W
     ///   - same height constraints as left
     fn assert_carousel(layout: &[(WindowId, Rect)], screen: Rect, active: usize) {
         let n = layout.len();
@@ -355,7 +355,7 @@ mod tests {
         let right = n - active - 1;
         let exp_ax = screen.x + col_w(left,  params);
         let exp_aw = screen.width - col_w(left, params) - col_w(right, params);
-        let right_x = screen.x + screen.width - BANDEAU_W;
+        let right_x = screen.x + screen.width - STRIP_W;
 
         let (_, ar) = &layout[active];
         assert_eq!(ar.x,      exp_ax,        "active x  (n={n} active={active})");
@@ -369,30 +369,30 @@ mod tests {
 
         for (i, (_, r)) in layout.iter().enumerate() {
             if i == active { continue; }
-            assert_eq!(r.width, BANDEAU_W, "[{i}] bandeau w (n={n} active={active})");
-            assert!(r.height > 0,          "[{i}] bandeau h > 0");
+            assert_eq!(r.width, STRIP_W, "[{i}] strip w (n={n} active={active})");
+            assert!(r.height > 0,          "[{i}] strip h > 0");
             assert!(r.y >= screen.y,       "[{i}] y >= screen.y");
             assert!(r.y + r.height <= screen.y + screen.height,
                     "[{i}] y+h overflows screen");
 
             if i < active {
-                assert_eq!(r.x, screen.x, "[{i}] left bandeau x");
+                assert_eq!(r.x, screen.x, "[{i}] left strip x");
                 left_h_sum += r.height;
             } else {
-                assert_eq!(r.x, right_x,  "[{i}] right bandeau x (n={n} active={active})");
+                assert_eq!(r.x, right_x,  "[{i}] right strip x (n={n} active={active})");
                 right_h_sum += r.height;
             }
         }
 
         if left > 0 {
-            let expected = screen.height - (left as i32 - 1) * BANDEAU_STACK_GAP;
+            let expected = screen.height - (left as i32 - 1) * STRIP_STACK_GAP;
             assert_eq!(left_h_sum, expected,
-                "left bandeaux heights+gaps should cover screen height (n={n} active={active})");
+                "left strips heights+gaps should cover screen height (n={n} active={active})");
         }
         if right > 0 {
-            let expected = screen.height - (right as i32 - 1) * BANDEAU_STACK_GAP;
+            let expected = screen.height - (right as i32 - 1) * STRIP_STACK_GAP;
             assert_eq!(right_h_sum, expected,
-                "right bandeaux heights+gaps should cover screen height (n={n} active={active})");
+                "right strips heights+gaps should cover screen height (n={n} active={active})");
         }
     }
 
@@ -482,39 +482,39 @@ mod tests {
         }
     }
 
-    // ─── Carousel: bandeau column positions ───────────────────────────────────
+    // ─── Carousel: strip column positions ─────────────────────────────────────
 
     #[test]
     fn left_bandeaux_are_left_of_active() {
-        // 5 windows, active=4 → all 4 left bandeaux share the left column
+        // 5 windows, active=4 → all 4 left strips share the left column
         let layout = compute_layout(&carousel(5, 4), FHD, DisplayMode::Carousel, true, LayoutParams::default());
         let active_x = layout[4].1.x;
         for i in 0..4 {
             assert!(layout[i].1.x < active_x,
-                "bandeau[{i}] should be left of active");
+                "strip[{i}] should be left of active");
         }
     }
 
     #[test]
     fn right_bandeaux_are_right_of_active() {
-        // 5 windows, active=0 → all 4 right bandeaux share the right column
+        // 5 windows, active=0 → all 4 right strips share the right column
         let layout = compute_layout(&carousel(5, 0), FHD, DisplayMode::Carousel, true, LayoutParams::default());
         let active_right = layout[0].1.x + layout[0].1.width;
         for i in 1..5 {
             assert!(layout[i].1.x >= active_right,
-                "bandeau[{i}] should be right of active");
+                "strip[{i}] should be right of active");
         }
     }
 
     #[test]
     fn left_bandeaux_stacked_top_to_bottom() {
-        // active=4, bandeaux 0..3 are stacked vertically in the left column.
+        // active=4, strips 0..3 are stacked vertically in the left column.
         // Their y values should be non-decreasing.
         let layout = compute_layout(&carousel(5, 4), FHD, DisplayMode::Carousel, true, LayoutParams::default());
         let ys: Vec<i32> = (0..4).map(|i| layout[i].1.y).collect();
         for i in 1..4 {
             assert!(ys[i] >= ys[i-1],
-                "left bandeaux y values should be non-decreasing: {ys:?}");
+                "left strips y values should be non-decreasing: {ys:?}");
         }
     }
 
@@ -524,26 +524,26 @@ mod tests {
         let ys: Vec<i32> = (1..5).map(|i| layout[i].1.y).collect();
         for i in 1..4 {
             assert!(ys[i] >= ys[i-1],
-                "right bandeaux y values should be non-decreasing: {ys:?}");
+                "right strips y values should be non-decreasing: {ys:?}");
         }
     }
 
     #[test]
     fn active_width_constant_regardless_of_bandeau_count() {
         // With vertical stacking the active window width only depends on
-        // whether there are any bandeaux on each side, not how many.
+        // whether there are any strips on each side, not how many.
         let scr = FHD;
-        // active=0: only right bandeaux
+        // active=0: only right strips
         let w1 = compute_layout(&carousel(2, 0), scr, DisplayMode::Carousel, true, LayoutParams::default())[0].1.width;
         let w2 = compute_layout(&carousel(5, 0), scr, DisplayMode::Carousel, true, LayoutParams::default())[0].1.width;
         assert_eq!(w1, w2,
-            "active width should be the same with 1 vs 4 right bandeaux");
+            "active width should be the same with 1 vs 4 right strips");
 
         // active=middle: both sides
         let w3 = compute_layout(&carousel(3, 1), scr, DisplayMode::Carousel, true, LayoutParams::default())[1].1.width;
         let w4 = compute_layout(&carousel(7, 3), scr, DisplayMode::Carousel, true, LayoutParams::default())[3].1.width;
         assert_eq!(w3, w4,
-            "active width should be the same when both sides have bandeaux");
+            "active width should be the same when both sides have strips");
     }
 
     // ─── Mosaic: structural invariants ────────────────────────────────────────
@@ -569,8 +569,8 @@ mod tests {
                     let c = carousel(n, active);
                     let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default());
                     let aw = layout[active].1.width;
-                    assert!(aw > BANDEAU_W,
-                        "n={n} active={active} tc={tc}: active_w={aw} ≤ BANDEAU_W");
+                    assert!(aw > STRIP_W,
+                        "n={n} active={active} tc={tc}: active_w={aw} ≤ STRIP_W");
                 }
             }
         }
@@ -584,7 +584,7 @@ mod tests {
                 let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: n }, true, LayoutParams::default());
                 let active_w = layout[active].1.width;
                 for (i, (_, r)) in layout.iter().enumerate() {
-                    if i != active && r.width > BANDEAU_W {
+                    if i != active && r.width > STRIP_W {
                         assert!(active_w > r.width,
                             "n={n} active={active}: active_w={active_w} should beat sibling_w={}", r.width);
                     }
@@ -597,7 +597,7 @@ mod tests {
     fn mosaic_tile_count_capped_to_n() {
         let layout = compute_layout(&carousel(3, 0), FHD, DisplayMode::Mosaic { tile_count: 99 }, true, LayoutParams::default());
         for (_, r) in &layout {
-            assert!(r.width > BANDEAU_W, "tile_count>n: all windows should be tiles");
+            assert!(r.width > STRIP_W, "tile_count>n: all windows should be tiles");
         }
     }
 
@@ -611,31 +611,31 @@ mod tests {
 
     #[test]
     fn mosaic_bandeau_columns_cover_full_height() {
-        // When bandeaux exist on a side they should tile the full screen height.
+        // When strips exist on a side they should tile the full screen height.
         let scr = FHD;
         for n in 3..=6 {
             for tc in 1..n {
-                let c = carousel(n, n / 2); // active in middle → bandeaux on both sides
+                let c = carousel(n, n / 2); // active in middle → strips on both sides
                 let layout = compute_layout(&c, scr, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default());
                 let left_h: i32 = layout.iter()
-                    .filter(|(_, r)| r.width == BANDEAU_W && r.x == scr.x)
+                    .filter(|(_, r)| r.width == STRIP_W && r.x == scr.x)
                     .map(|(_, r)| r.height)
                     .sum();
                 let right_h: i32 = layout.iter()
-                    .filter(|(_, r)| r.width == BANDEAU_W && r.x == scr.x + scr.width - BANDEAU_W)
+                    .filter(|(_, r)| r.width == STRIP_W && r.x == scr.x + scr.width - STRIP_W)
                     .map(|(_, r)| r.height)
                     .sum();
-                let left_count  = layout.iter().filter(|(_, r)| r.width == BANDEAU_W && r.x == scr.x).count();
-                let right_count = layout.iter().filter(|(_, r)| r.width == BANDEAU_W && r.x == scr.x + scr.width - BANDEAU_W).count();
+                let left_count  = layout.iter().filter(|(_, r)| r.width == STRIP_W && r.x == scr.x).count();
+                let right_count = layout.iter().filter(|(_, r)| r.width == STRIP_W && r.x == scr.x + scr.width - STRIP_W).count();
                 if left_h > 0 {
-                    let expected = scr.height - (left_count as i32 - 1) * BANDEAU_STACK_GAP;
+                    let expected = scr.height - (left_count as i32 - 1) * STRIP_STACK_GAP;
                     assert_eq!(left_h, expected,
-                        "n={n} tc={tc}: left bandeau heights don't cover screen");
+                        "n={n} tc={tc}: left strip heights don't cover screen");
                 }
                 if right_h > 0 {
-                    let expected = scr.height - (right_count as i32 - 1) * BANDEAU_STACK_GAP;
+                    let expected = scr.height - (right_count as i32 - 1) * STRIP_STACK_GAP;
                     assert_eq!(right_h, expected,
-                        "n={n} tc={tc}: right bandeau heights don't cover screen");
+                        "n={n} tc={tc}: right strip heights don't cover screen");
                 }
             }
         }
@@ -652,8 +652,8 @@ mod tests {
                         for (_, r) in &layout {
                             assert!(r.width > 0);
                             assert!(r.height > 0);
-                            // Tiles span the full screen height; stacked bandeaux do not.
-                            if r.width > BANDEAU_W {
+                            // Tiles span the full screen height; stacked strips do not.
+                            if r.width > STRIP_W {
                                 assert_eq!(r.y,      scr.y,      "tile y");
                                 assert_eq!(r.height, scr.height, "tile h");
                             }

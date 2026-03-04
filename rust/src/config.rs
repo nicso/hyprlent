@@ -66,6 +66,12 @@ pub struct Config {
     #[serde(default = "default_border_width")]
     pub border_width: i32,
 
+    #[serde(default = "default_strip_border_color")]
+    pub strip_border_color: HexColor,
+
+    #[serde(default = "default_strip_border_width")]
+    pub strip_border_width: i32,
+
     #[serde(default = "default_strip_bg")]
     pub strip_bg_color: HexColor,
 
@@ -78,9 +84,11 @@ fn default_true()          -> bool     { true }
 fn default_strip_width()   -> i32      { 40 }
 fn default_strip_gap()     -> i32      { 2 }
 fn default_strip_stack_gap() -> i32    { 3 }
-fn default_border_color()  -> HexColor { HexColor::from_rgb_str("#FFCC00").unwrap() }
-fn default_border_width()  -> i32      { 3 }
-fn default_strip_bg()      -> HexColor { HexColor::from_rgb_str("#282828").unwrap() }
+fn default_border_color()        -> HexColor { HexColor::from_rgb_str("#FFCC00").unwrap() }
+fn default_border_width()        -> i32      { 3 }
+fn default_strip_border_color()  -> HexColor { HexColor::from_rgb_str("#FFCC00").unwrap() }
+fn default_strip_border_width()  -> i32      { 1 }
+fn default_strip_bg()            -> HexColor { HexColor::from_rgb_str("#282828").unwrap() }
 fn default_strip_fg()      -> HexColor { HexColor::from_rgb_str("#C8C8C8").unwrap() }
 
 impl Default for Config {
@@ -93,6 +101,8 @@ impl Default for Config {
             strip_stack_gap:     default_strip_stack_gap(),
             border_color:        default_border_color(),
             border_width:        default_border_width(),
+            strip_border_color:  default_strip_border_color(),
+            strip_border_width:  default_strip_border_width(),
             strip_bg_color:      default_strip_bg(),
             strip_fg_color:      default_strip_fg(),
         }
