@@ -539,9 +539,9 @@ unsafe extern "system" fn bandeau_wnd_proc(
                 //   x = left edge of character cells (chars extend to x + font_height in screen)
                 //   y = start of baseline, text flows upward from here
                 // x=2 → chars span [2, 2+14] ≈ centred in a 40px bandeau
-                // y=h/2 → text flows upward from mid-height (matches AHK layout)
+                // y=h-4 → baseline anchored 4px from the bottom; text flows upward
                 let text_w: Vec<u16> = title.encode_utf16().collect();
-                let _ = TextOutW(hdc, 2, h / 2, &text_w);
+                let _ = TextOutW(hdc, 2, h - 4, &text_w);
 
                 SelectObject(hdc, old);
                 let _ = DeleteObject(HGDIOBJ(hfont.0));
