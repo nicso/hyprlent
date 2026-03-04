@@ -254,7 +254,8 @@ impl AppState {
             log!("apply_layout mon={hmon} screen=({},{} {}x{}) active={} n={} {:?}",
                  screen.x, screen.y, screen.width, screen.height,
                  carousel.active_index(), carousel.len(), mode);
-            let layout = compute_layout(carousel, screen, mode);
+            let layout = compute_layout(carousel, screen, mode,
+                                       self.config.bandeau_vertical_stack);
             let active_wid = carousel.active();
             (layout, active_wid)
         };

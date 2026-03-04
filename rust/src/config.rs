@@ -11,13 +11,22 @@ pub struct Config {
     /// override has been set).
     #[serde(default = "default_tile_count")]
     pub tile_count_default: usize,
+    /// When true (default), all bandeaux on the same side share one 40px
+    /// column and are stacked vertically.  When false, each bandeau gets its
+    /// own 40px column (old horizontal behaviour).
+    #[serde(default = "default_true")]
+    pub bandeau_vertical_stack: bool,
 }
 
 fn default_tile_count() -> usize { 1 }
+fn default_true() -> bool { true }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tile_count_default: default_tile_count() }
+        Self {
+            tile_count_default: default_tile_count(),
+            bandeau_vertical_stack: default_true(),
+        }
     }
 }
 
