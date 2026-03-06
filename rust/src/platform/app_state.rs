@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::Config;
+use crate::core::animation::AnimationEngine;
 use crate::core::carousel::Carousel;
 use crate::core::layout::compute_layout;
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
@@ -33,6 +34,8 @@ pub struct AppState {
     pub strips: HashMap<isize, Vec<u64>>,
     /// Original window rects captured at first tracking — restored on exit.
     pub original_rects: HashMap<u64, crate::core::model::Rect>,
+    /// In-flight window animations.
+    pub animation: AnimationEngine,
     /// Loaded configuration (scalars like tile_count_default).
     pub config: Config,
     /// Path to hyprlent.toml — used by save_config().
@@ -55,6 +58,9 @@ impl AppState {
             border_hwnd: win32::create_border_window(),
             strips: HashMap::new(),
             original_rects: HashMap::new(),
+            animation: AnimationEngine::new(
+                std::time::Duration::from_millis(config.animation_ms as u64)
+            ),
             config,
             config_path,
             config_mtime,
@@ -150,6 +156,7 @@ impl AppState {
     }
 
     pub fn on_destroyed(&mut self, hwnd: u64) {
+        self.animation.clear(hwnd);
         if self.nav_target == Some(hwnd) { self.nav_target = None; }
         if let Some(hmon) = self.win_monitor.remove(&hwnd) {
             log!("on_destroyed 0x{hwnd:X} mon={hmon}");
@@ -244,6 +251,7 @@ impl AppState {
             }
             None => {
                 log!("shrink 0x{hwnd:X} → remove");
+                self.animation.clear(hwnd);
                 self.win_frac.remove(&hwnd);
                 self.win_monitor.remove(&hwnd);
                 if let Some(c) = self.carousels.get_mut(&hmon) {
@@ -303,13 +311,25 @@ impl AppState {
         for (wid, rect) in &layout {
             let is_tile = rect.width > self.config.strip_width;
             if is_tile {
-                // Full-size tile (active window in carousel, or any visible
-                // window in mosaic mode) — position it normally.
+                // Full-size tile — position via animation if on-screen, else snap.
                 let label = if Some(*wid) == active_wid { "active " } else { "tile   " };
                 log!("  {label} 0x{:X} \"{}\" ({},{} {}x{})",
                      wid.0, win32::get_window_title_raw(wid.0),
                      rect.x, rect.y, rect.width, rect.height);
-                win32::set_window_pos(wid.0, *rect);
+
+                // Current position: prefer animation engine (avoids GetWindowRect
+                // lag during in-flight animation), fall back to Win32.
+                let current = self.animation.current_rect(wid.0)
+                    .or_else(|| win32::get_window_rect(wid.0))
+                    .unwrap_or(*rect);
+
+                // Animate only if the window is on-screen (not parked at -32000).
+                if !self.animation.duration.is_zero() && current.x > -10_000 {
+                    self.animation.set_target(wid.0, current, *rect);
+                } else {
+                    self.animation.clear(wid.0);
+                    win32::set_window_pos(wid.0, *rect);
+                }
             } else {
                 // Strip — park the real window off-screen and show the overlay.
                 let title = win32::get_window_title_raw(wid.0);
@@ -325,6 +345,7 @@ impl AppState {
                         }
                     }
                 }
+                self.animation.clear(wid.0);
                 win32::park_window(wid.0);
                 if let Some(bh) = self.strips.get(&hmon).and_then(|p| p.get(bx)).copied() {
                     win32::show_strip(bh, *rect, &title, wid.0);
@@ -340,11 +361,14 @@ impl AppState {
             }
         }
 
-        // Border overlay follows the active window
+        // Border overlay follows the active window.
+        // If it is currently animating, the tick will update it progressively.
         if let Some(border) = self.border_hwnd {
             if let Some(active) = active_wid {
                 if let Some((_, rect)) = layout.iter().find(|(w, _)| *w == active) {
-                    win32::show_border(border, *rect);
+                    if !self.animation.is_animating(active.0) {
+                        win32::show_border(border, *rect);
+                    }
                 }
             } else {
                 win32::hide_border(border);
@@ -355,6 +379,25 @@ impl AppState {
     pub fn apply_all_layouts(&mut self) {
         let hmons: Vec<isize> = self.carousels.keys().copied().collect();
         for hmon in hmons { self.apply_layout(hmon); }
+    }
+
+    /// Called at ~60fps. Advances in-flight animations and applies positions.
+    pub fn tick_animations(&mut self) {
+        if self.animation.is_idle() { return; }
+        let positions = self.animation.tick();
+        for &(hwnd, rect) in &positions {
+            win32::set_window_pos(hwnd, rect);
+        }
+        // Keep border aligned with the focused window during animation.
+        if let Some(border) = self.border_hwnd {
+            let focused = win32::get_foreground_window()
+                .filter(|h| self.win_monitor.contains_key(h));
+            if let Some(f) = focused {
+                if let Some(&(_, rect)) = positions.iter().find(|&&(h, _)| h == f) {
+                    win32::show_border(border, rect);
+                }
+            }
+        }
     }
 
     /// Restore every tracked window to its original rect and hide all overlays.
@@ -435,7 +478,8 @@ impl AppState {
         };
         log!("send_to_monitor {dir:?}: 0x{hwnd:X} mon={src} → mon={dst}");
 
-        // Remove from source
+        // Remove from source (snap on new monitor — no cross-screen animation)
+        self.animation.clear(hwnd);
         self.win_monitor.remove(&hwnd);
         if let Some(c) = self.carousels.get_mut(&src) { c.remove(WindowId(hwnd)); }
         self.apply_layout(src);

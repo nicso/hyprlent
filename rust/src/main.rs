@@ -135,7 +135,7 @@ fn main() {
     log!("  Win+Shift+Q            — fermer");
 
     // ── Message loop ──────────────────────────────────────────────────────────
-    win32::message_loop(|id| {
+    win32::message_loop(|id| {  // hotkey
         // hotkey handler (below)
         let name = match id {
             HK_NAV_PREV   => "NAV_PREV",
@@ -181,7 +181,11 @@ fn main() {
             HK_SEND_DOWN  => s.send_to_monitor(Direction::Down),
             _ => {}
         }
-    }, || {
+    }, || {  // 60fps tick
+        let Some(app) = APP.get() else { return };
+        let Ok(mut s) = app.lock() else { return };
+        s.tick_animations();
+    }, || {  // 1s config reload
         let Some(app) = APP.get() else { return };
         let Ok(mut s) = app.lock() else { return };
         s.try_reload_config();

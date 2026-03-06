@@ -46,6 +46,63 @@ impl Animation {
     }
 }
 
+// ─── AnimationEngine ──────────────────────────────────────────────────────────
+
+use std::collections::HashMap;
+
+/// Manages all in-flight window animations.
+pub struct AnimationEngine {
+    active: HashMap<u64, Animation>,
+    pub duration: Duration,
+}
+
+impl AnimationEngine {
+    pub fn new(duration: Duration) -> Self {
+        Self { active: HashMap::new(), duration }
+    }
+
+    /// Start or redirect the animation for `id`.
+    /// * Already animating toward `target` → no-op.
+    /// * Already animating toward something else → redirect from current position.
+    /// * Not animating → start from `from`.
+    pub fn set_target(&mut self, id: u64, from: Rect, target: Rect) {
+        if self.duration.is_zero() { return; }
+        if let Some(anim) = self.active.get_mut(&id) {
+            if anim.target != target {
+                anim.redirect(target, Instant::now());
+            }
+        } else if from != target {
+            self.active.insert(id, Animation::new(from, target, self.duration));
+        }
+    }
+
+    /// Remove any animation for `id` (window parked, removed, or snapped).
+    pub fn clear(&mut self, id: u64) {
+        self.active.remove(&id);
+    }
+
+    /// Advance all animations, returning interpolated `(id, rect)` for each.
+    /// Finished animations are removed.
+    pub fn tick(&mut self) -> Vec<(u64, Rect)> {
+        let now = Instant::now();
+        let mut out = Vec::with_capacity(self.active.len());
+        self.active.retain(|&id, anim| {
+            out.push((id, anim.sample(now)));
+            !anim.is_done(now)
+        });
+        out
+    }
+
+    pub fn is_idle(&self) -> bool { self.active.is_empty() }
+
+    pub fn is_animating(&self, id: u64) -> bool { self.active.contains_key(&id) }
+
+    /// Current interpolated position for `id`, or `None` if not animating.
+    pub fn current_rect(&self, id: u64) -> Option<Rect> {
+        self.active.get(&id).map(|a| a.sample(Instant::now()))
+    }
+}
+
 // ─── tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

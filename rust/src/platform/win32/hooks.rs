@@ -195,27 +195,31 @@ pub fn setup_ctrl_handler() {
 
 // ─── Message loop ─────────────────────────────────────────────────────────────
 
-pub fn message_loop(mut on_hotkey: impl FnMut(i32), mut on_timer: impl FnMut()) {
+pub fn message_loop(
+    mut on_hotkey: impl FnMut(i32),
+    mut on_tick:   impl FnMut(), // ~60fps animation tick
+    mut on_config: impl FnMut(), // 1s config hot-reload
+) {
     unsafe {
-        // With hWnd=NULL the nIDEvent hint is ignored; Windows assigns its own ID.
-        // Save the returned value for WM_TIMER comparison.
-        let timer_id = SetTimer(None, 0, 1000, None);
-        if timer_id == 0 {
-            tracing::warn!("SetTimer failed — hot-reload disabled");
-        }
+        // hWnd=NULL: nIDEvent hint is ignored, Windows returns the actual ID.
+        let tick_timer = SetTimer(None, 0, 16,   None); // ~60fps
+        let cfg_timer  = SetTimer(None, 0, 1000, None); // 1s
+        if tick_timer == 0 { tracing::warn!("animation timer failed"); }
+        if cfg_timer  == 0 { tracing::warn!("config timer failed"); }
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY {
                 on_hotkey(msg.wParam.0 as i32);
-            } else if msg.message == WM_TIMER && msg.wParam.0 == timer_id {
-                on_timer();
+            } else if msg.message == WM_TIMER {
+                if msg.wParam.0 == tick_timer { on_tick(); }
+                else if msg.wParam.0 == cfg_timer { on_config(); }
             } else {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-        if timer_id != 0 {
-            let _ = KillTimer(None, timer_id);
-        }
+        if tick_timer != 0 { let _ = KillTimer(None, tick_timer); }
+        if cfg_timer  != 0 { let _ = KillTimer(None, cfg_timer);  }
     }
 }
