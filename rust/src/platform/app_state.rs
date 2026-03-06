@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::Config;
-use crate::core::animation::AnimationEngine;
+use crate::core::animation::{AnimationEngine, Easing};
 use crate::core::carousel::Carousel;
 use crate::core::layout::compute_layout;
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
@@ -59,7 +59,8 @@ impl AppState {
             strips: HashMap::new(),
             original_rects: HashMap::new(),
             animation: AnimationEngine::new(
-                std::time::Duration::from_millis(config.animation_ms as u64)
+                std::time::Duration::from_millis(config.animation_ms as u64),
+                Easing::from_str(&config.animation_easing),
             ),
             config,
             config_path,
@@ -514,6 +515,9 @@ impl AppState {
         self.config_mtime = mtime;
         let (new_cfg, _) = crate::config::load(&self.config_path);
         self.config = new_cfg;
+        // Update animation engine from new config
+        self.animation.duration = std::time::Duration::from_millis(self.config.animation_ms as u64);
+        self.animation.easing   = Easing::from_str(&self.config.animation_easing);
         super::win32::apply_display_config(&self.config);
         self.apply_all_layouts();
         log!("config hot-reloaded");

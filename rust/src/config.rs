@@ -81,9 +81,14 @@ pub struct Config {
     /// Animation duration in milliseconds. 0 = instant snap.
     #[serde(default = "default_animation_ms")]
     pub animation_ms: u32,
+
+    /// Easing curve: "linear", "ease_in", "ease_out", "ease_in_out".
+    #[serde(default = "default_animation_easing")]
+    pub animation_easing: String,
 }
 
-fn default_animation_ms() -> u32      { 150 }
+fn default_animation_ms()     -> u32    { 150 }
+fn default_animation_easing() -> String { "ease_in_out".to_string() }
 fn default_tile_count()    -> usize    { 1 }
 fn default_true()          -> bool     { true }
 fn default_strip_width()   -> i32      { 40 }
@@ -111,6 +116,7 @@ impl Default for Config {
             strip_bg_color:      default_strip_bg(),
             strip_fg_color:      default_strip_fg(),
             animation_ms:        default_animation_ms(),
+            animation_easing:    default_animation_easing(),
         }
     }
 }
