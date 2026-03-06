@@ -9,18 +9,22 @@ use crate::core::model::{Direction, WindowId};
 use platform::app_state::{AppState, APP};
 use platform::win32::{self, *};
 
-/// Simple timestamped logger — prints to stdout, flushed immediately.
+/// Logging macro — wraps tracing::info! for structured, filterable output.
+/// Override verbosity at runtime with the RUST_LOG env var (e.g. RUST_LOG=debug).
 #[macro_export]
 macro_rules! log {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let msg = format!($($arg)*);
-        println!("[hypr] {msg}");
-        let _ = std::io::stdout().flush();
-    }};
+    ($($arg:tt)*) => { tracing::info!($($arg)*) };
 }
 
 fn main() {
+    // ── Logging ───────────────────────────────────────────────────────────────
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     // ── Config ────────────────────────────────────────────────────────────────
     // hyprlent.toml lives next to the executable.
     let config_path = std::env::current_exe()
