@@ -1,11 +1,12 @@
 use crate::log;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use crate::config::Config;
 use crate::core::animation::{AnimationEngine, Easing};
 use crate::core::carousel::Carousel;
+use crate::core::focus::{FocusMachine, OnForegroundDecision, TickHealResult};
 use crate::core::layout::compute_layout;
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
 use super::win32;
@@ -21,12 +22,8 @@ pub struct AppState {
     pub tile_counts: HashMap<isize, usize>,
     /// HWND of our own console — never tracked.
     pub console_hwnd: Option<u64>,
-    /// Window we're currently navigating to; spurious focus events from other
-    /// windows are ignored until this one gets focus (or is cleared).
-    pub nav_target: Option<u64>,
-    /// HWNDs we called SetForegroundWindow on but then superseded with a newer
-    /// navigation.  Their delayed EVENT_SYSTEM_FOREGROUND must be discarded.
-    pub stale_focus: HashSet<u64>,
+    /// Pure focus state machine: nav_target, nav_src, stale_focus, last_focused.
+    pub focus: FocusMachine,
     /// HWND of the border overlay window (None if creation failed).
     pub border_hwnd: Option<u64>,
     /// Per-monitor strip overlay pools — grown on demand, reused across layouts.
@@ -53,8 +50,7 @@ impl AppState {
             win_frac: HashMap::new(),
             tile_counts: HashMap::new(),
             console_hwnd,
-            nav_target: None,
-            stale_focus: HashSet::new(),
+            focus: FocusMachine::new(),
             border_hwnd: win32::create_border_window(),
             strips: HashMap::new(),
             original_rects: HashMap::new(),
@@ -81,30 +77,40 @@ impl AppState {
             return;
         }
 
-        // Discard delayed events from navigations we have since superseded.
-        if self.stale_focus.remove(&hwnd) {
-            log!("on_foreground: stale superseded event 0x{hwnd:X}, skip");
-            return;
-        }
+        let is_tracked = self.win_monitor.contains_key(&hwnd);
+        let os_fg = win32::get_foreground_window().unwrap_or(0);
+        // True when the OS foreground is already our nav_target (secondary window
+        // of the same application fired the event — hypothesis A).
+        let os_fg_is_target = self.focus.nav_target.map(|t| os_fg == t).unwrap_or(false);
 
-        // During navigation: ignore spurious system/untracked events, but let
-        // intentional focus changes (tracked window, user click / Alt+Tab) through.
-        if let Some(target) = self.nav_target {
-            if hwnd == target {
-                log!("on_foreground: navigation target reached 0x{hwnd:X}");
-                self.nav_target = None;
-                // fall through to normal processing
-            } else if self.win_monitor.contains_key(&hwnd) {
-                // A tracked window got focus — user acted intentionally, abort nav.
-                // Mark the old target stale so its delayed event is discarded.
-                log!("on_foreground: nav aborted, user focused 0x{hwnd:X} (was 0x{target:X})");
-                self.stale_focus.insert(target);
-                self.nav_target = None;
-                // fall through to normal processing
-            } else {
-                // Untracked/system window — spurious event during navigation, skip.
-                log!("on_foreground: ignoring spurious 0x{hwnd:X} (nav target=0x{target:X})");
+        match self.focus.on_foreground(hwnd, is_tracked, os_fg_is_target) {
+            OnForegroundDecision::Stale { refocus } => {
+                log!("on_foreground: stale 0x{hwnd:X} discarded (os_fg=0x{os_fg:X})");
+                if let Some(correct) = refocus {
+                    if self.focus.nav_target.is_none() {
+                        // No nav in flight — safe to re-assert.
+                        // Use begin_nav so the re-assertion event is expected
+                        // and won't abort a subsequent navigation.
+                        log!("  re-asserting focus → 0x{correct:X}");
+                        self.focus.begin_nav(correct, None);
+                        win32::set_foreground_window(correct);
+                    } else {
+                        // Nav already in flight — re-assertion would interfere.
+                        log!("  re-assertion suppressed (nav_target=0x{:X} in flight)",
+                             self.focus.nav_target.unwrap());
+                    }
+                }
                 return;
+            }
+            OnForegroundDecision::Spurious => {
+                log!("on_foreground: spurious 0x{hwnd:X} (os_fg=0x{os_fg:X} nav=0x{:X})",
+                     self.focus.nav_target.unwrap_or(0));
+                return;
+            }
+            OnForegroundDecision::Process => {
+                if self.focus.nav_target.is_none() && os_fg != hwnd && os_fg != 0 {
+                    log!("on_foreground: event=0x{hwnd:X} os_fg=0x{os_fg:X} (diverged)");
+                }
             }
         }
 
@@ -125,10 +131,36 @@ impl AppState {
             self.win_monitor.insert(hwnd, hmon);
             if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
             self.apply_layout(hmon);
+            self.focus.set_last_focused(hwnd);
             return;
         }
 
         // ── Known window ─────────────────────────────────────────────────────
+
+        // Keep win_monitor in sync with the OS's view of which monitor the
+        // window is on.  Can drift when the user drags a window to another
+        // screen.  Skip during in-flight navigation or animation: the window's
+        // physical position may be mid-transition and get_monitor_for_window
+        // unreliable.
+        let stored_hmon = *self.win_monitor.get(&hwnd).unwrap(); // key exists (checked above)
+        if stored_hmon != hmon && self.focus.nav_target.is_none() && !self.animation.is_animating(hwnd) {
+            log!("on_foreground: 0x{hwnd:X} monitor drift {stored_hmon}→{hmon}; migrating");
+            self.win_monitor.insert(hwnd, hmon);
+            let in_new = self.carousels.get(&hmon)
+                .map(|c| c.windows().iter().any(|&w| w == WindowId(hwnd)))
+                .unwrap_or(false);
+            if !in_new {
+                if let Some(c) = self.carousels.get_mut(&stored_hmon) { c.remove(WindowId(hwnd)); }
+                let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
+                c.insert_after_active(WindowId(hwnd));
+            } else {
+                // already in new carousel (e.g. after send_to_monitor); just clean up old
+                if let Some(c) = self.carousels.get_mut(&stored_hmon) { c.remove(WindowId(hwnd)); }
+            }
+            self.apply_layout(stored_hmon);
+            // fall through — apply_layout(hmon) fires at the end of this branch
+        }
+
         // Skip layout if this window is already the active one on its monitor.
         // This prevents cascading SetWindowPos calls when apps (e.g. Electron,
         // VSCode) fire rapid internal focus events on the same HWND.
@@ -143,10 +175,18 @@ impl AppState {
             // with the mouse: the window is already active on its carousel but the
             // border overlay may still be sitting on a different monitor's window.
             if let Some(border) = self.border_hwnd {
-                if let Some(rect) = win32::get_window_rect(hwnd) {
+                // Prefer animation engine position (no OS round-trip lag).
+                let rect = self.animation.current_rect(hwnd)
+                    .or_else(|| win32::get_window_rect(hwnd));
+                if let Some(rect) = rect {
+                    log!("  border SAME → 0x{hwnd:X} ({},{} {}x{})",
+                         rect.x, rect.y, rect.width, rect.height);
                     win32::show_border(border, rect);
+                } else {
+                    log!("  border SAME → 0x{hwnd:X} NO RECT");
                 }
             }
+            self.focus.set_last_focused(hwnd);
             return;
         }
 
@@ -154,11 +194,12 @@ impl AppState {
              win32::get_window_title_raw(hwnd));
         if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
         self.apply_layout(hmon);
+        self.focus.set_last_focused(hwnd);
     }
 
     pub fn on_destroyed(&mut self, hwnd: u64) {
         self.animation.clear(hwnd);
-        if self.nav_target == Some(hwnd) { self.nav_target = None; }
+        self.focus.on_destroyed(hwnd);
         if let Some(hmon) = self.win_monitor.remove(&hwnd) {
             log!("on_destroyed 0x{hwnd:X} mon={hmon}");
             self.win_frac.remove(&hwnd);
@@ -175,19 +216,18 @@ impl AppState {
         // Prefer nav_target's monitor: it represents our explicit intent (set
         // by focus_monitor or a previous navigate whose focus change is still
         // in flight).  Fall back to whatever window actually has foreground.
-        let hmon = self.nav_target
+        let hmon = self.focus.nav_target
             .and_then(|t| self.win_monitor.get(&t).copied())
             .or_else(|| self.active_hwnd_and_monitor().map(|(_, h)| h));
-        // Old nav_target is superseded — any delayed event for it must be ignored.
-        if let Some(old) = self.nav_target { self.stale_focus.insert(old); }
-        self.nav_target = None;
         let Some(hmon) = hmon else { return };
         if let Some(c) = self.carousels.get_mut(&hmon) {
+            let src = c.active().map(|w| w.0);
             c.prev();
             if let Some(target) = c.active() {
-                log!("navigate_prev → 0x{:X} \"{}\"", target.0,
-                     win32::get_window_title_raw(target.0));
-                self.nav_target = Some(target.0);
+                let fg = win32::get_foreground_window().unwrap_or(0);
+                log!("navigate_prev fg=0x{fg:X} → 0x{:X} \"{}\"",
+                     target.0, win32::get_window_title_raw(target.0));
+                self.focus.begin_nav(target.0, src);
                 self.apply_layout(hmon);
                 win32::set_foreground_window(target.0);
             }
@@ -195,19 +235,18 @@ impl AppState {
     }
 
     pub fn navigate_next(&mut self) {
-        // Same intent-first logic as navigate_prev.
-        let hmon = self.nav_target
+        let hmon = self.focus.nav_target
             .and_then(|t| self.win_monitor.get(&t).copied())
             .or_else(|| self.active_hwnd_and_monitor().map(|(_, h)| h));
-        if let Some(old) = self.nav_target { self.stale_focus.insert(old); }
-        self.nav_target = None;
         let Some(hmon) = hmon else { return };
         if let Some(c) = self.carousels.get_mut(&hmon) {
+            let src = c.active().map(|w| w.0);
             c.next();
             if let Some(target) = c.active() {
-                log!("navigate_next → 0x{:X} \"{}\"", target.0,
-                     win32::get_window_title_raw(target.0));
-                self.nav_target = Some(target.0);
+                let fg = win32::get_foreground_window().unwrap_or(0);
+                log!("navigate_next fg=0x{fg:X} → 0x{:X} \"{}\"",
+                     target.0, win32::get_window_title_raw(target.0));
+                self.focus.begin_nav(target.0, src);
                 self.apply_layout(hmon);
                 win32::set_foreground_window(target.0);
             }
@@ -363,17 +402,28 @@ impl AppState {
         }
 
         // Border overlay follows the active window.
-        // If it is currently animating, the tick will update it progressively.
-        if let Some(border) = self.border_hwnd {
-            if let Some(active) = active_wid {
-                if let Some((_, rect)) = layout.iter().find(|(w, _)| *w == active) {
-                    if !self.animation.is_animating(active.0) {
-                        win32::show_border(border, *rect);
+        //
+        // IMPORTANT: only update the border when focus is SETTLED (no pending
+        // navigation).  When nav_target is set, we called SetForegroundWindow
+        // but the OS hasn't confirmed the switch yet.  If Windows refuses the
+        // switch (foreground lock, etc.) we'd leave the border on the wrong
+        // window forever.  We let on_foreground handle it once confirmed.
+        if self.focus.nav_target.is_none() {
+            if let Some(border) = self.border_hwnd {
+                if let Some(active) = active_wid {
+                    if let Some((_, target_rect)) = layout.iter().find(|(w, _)| *w == active) {
+                        let show_rect = self.animation.current_rect(active.0)
+                            .unwrap_or(*target_rect);
+                        log!("  border layout → 0x{:X} ({},{} {}x{})",
+                             active.0, show_rect.x, show_rect.y, show_rect.width, show_rect.height);
+                        win32::show_border(border, show_rect);
                     }
+                } else {
+                    win32::hide_border(border);
                 }
-            } else {
-                win32::hide_border(border);
             }
+        } else {
+            log!("  border deferred (nav_target=0x{:X})", self.focus.nav_target.unwrap());
         }
     }
 
@@ -384,17 +434,44 @@ impl AppState {
 
     /// Called at ~60fps. Advances in-flight animations and applies positions.
     pub fn tick_animations(&mut self) {
+        const NAV_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+        let current_fg = win32::get_foreground_window();
+        match self.focus.tick_heal(current_fg, NAV_TIMEOUT) {
+            TickHealResult::Confirmed(hwnd) => {
+                log!("tick: nav confirmed 0x{hwnd:X} (already foreground)");
+                if let Some(&hmon) = self.win_monitor.get(&hwnd) {
+                    self.apply_layout(hmon);
+                }
+            }
+            TickHealResult::TimedOut { actual_fg } => {
+                let fg = actual_fg.unwrap_or(0);
+                log!("tick: nav timed out — realigning border to actual fg=0x{fg:X}");
+                // Re-assert the border to the actual foreground window.
+                if let Some(fg_hwnd) = actual_fg {
+                    if let Some(&hmon) = self.win_monitor.get(&fg_hwnd) {
+                        self.apply_layout(hmon);
+                    }
+                }
+            }
+            TickHealResult::Idle | TickHealResult::Pending => {}
+        }
+
         if self.animation.is_idle() { return; }
         let positions = self.animation.tick();
         for &(hwnd, rect) in &positions {
             win32::set_window_pos(hwnd, rect);
         }
-        // Keep border aligned with the focused window during animation.
+        // Keep border aligned with the intended focused window during animation.
+        // Prefer nav_target (known intent) over GetForegroundWindow() which may
+        // still return the previous window while SetForegroundWindow() settles.
         if let Some(border) = self.border_hwnd {
-            let focused = win32::get_foreground_window()
-                .filter(|h| self.win_monitor.contains_key(h));
-            if let Some(f) = focused {
-                if let Some(&(_, rect)) = positions.iter().find(|&&(h, _)| h == f) {
+            let border_src = self.focus.nav_target
+                .or_else(|| win32::get_foreground_window()
+                    .filter(|h| self.win_monitor.contains_key(h)));
+            if let Some(src) = border_src {
+                if let Some(&(_, rect)) = positions.iter().find(|&&(h, _)| h == src) {
+                    tracing::debug!("tick: border → 0x{src:X} ({},{} {}x{})",
+                                    rect.x, rect.y, rect.width, rect.height);
                     win32::show_border(border, rect);
                 }
             }
@@ -448,22 +525,22 @@ impl AppState {
         // Use nav_target's monitor if a navigation is still in flight,
         // same as navigate_prev/next — avoids operating on the wrong monitor
         // when a hotkey fires before the foreground event settles.
-        let hmon = self.nav_target
+        let hmon = self.focus.nav_target
             .and_then(|t| self.win_monitor.get(&t).copied())
             .or_else(|| self.active_hwnd_and_monitor().map(|(_, h)| h));
-        if let Some(old) = self.nav_target { self.stale_focus.insert(old); }
-        self.nav_target = None;
         let Some(hmon) = hmon else { return };
         let monitors = win32::enumerate_monitors();
         let Some(dst_mon) = find_neighbor(hmon, dir, &monitors) else {
-            log!("focus_monitor {dir:?}: no neighbour");
+            log!("focus_monitor {dir:?}: no neighbour (from mon={hmon}, {} monitors)", monitors.len());
             return;
         };
         log!("focus_monitor {dir:?}: mon={hmon} → mon={dst_mon}");
+        // Track the source monitor's active window so its late event is discarded.
+        let src_active = self.carousels.get(&hmon).and_then(|c| c.active()).map(|w| w.0);
         win32::move_cursor_to_monitor_center(dst_mon);
         if let Some(c) = self.carousels.get(&dst_mon) {
             if let Some(wid) = c.active() {
-                self.nav_target = Some(wid.0);
+                self.focus.begin_nav(wid.0, src_active);
                 self.apply_layout(dst_mon);
                 win32::set_foreground_window(wid.0);
             }
@@ -491,8 +568,7 @@ impl AppState {
         self.win_monitor.insert(hwnd, dst);
 
         win32::move_cursor_to_monitor_center(dst);
-        if let Some(old) = self.nav_target { self.stale_focus.insert(old); }
-        self.nav_target = Some(hwnd);
+        self.focus.begin_nav(hwnd, None);
         self.apply_layout(dst);
         win32::set_foreground_window(hwnd);
     }
@@ -554,4 +630,84 @@ fn find_neighbor(current: isize, dir: Direction, monitors: &[(isize, Rect)]) -> 
             Down  => r.y - (cur.y + cur.height),
         })
         .map(|(h, _)| *h)
+}
+
+// ─── tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(h: isize, x: i32, y: i32, w: i32, height: i32) -> (isize, Rect) {
+        (h, Rect::new(x, y, w, height))
+    }
+
+    fn horizontal_pair() -> Vec<(isize, Rect)> {
+        vec![
+            mon(1, 0,    0, 1920, 1080), // left
+            mon(2, 1920, 0, 1920, 1080), // right
+        ]
+    }
+
+    #[test]
+    fn left_finds_left_monitor() {
+        assert_eq!(find_neighbor(2, Direction::Left, &horizontal_pair()), Some(1));
+    }
+
+    #[test]
+    fn right_finds_right_monitor() {
+        assert_eq!(find_neighbor(1, Direction::Right, &horizontal_pair()), Some(2));
+    }
+
+    #[test]
+    fn left_from_leftmost_is_none() {
+        assert_eq!(find_neighbor(1, Direction::Left, &horizontal_pair()), None);
+    }
+
+    #[test]
+    fn right_from_rightmost_is_none() {
+        assert_eq!(find_neighbor(2, Direction::Right, &horizontal_pair()), None);
+    }
+
+    #[test]
+    fn unknown_hmon_is_none() {
+        assert_eq!(find_neighbor(99, Direction::Left, &horizontal_pair()), None);
+    }
+
+    #[test]
+    fn up_down_vertical_pair() {
+        let monitors = vec![
+            mon(1, 0,    0, 1920, 1080), // top
+            mon(2, 0, 1080, 1920, 1080), // bottom
+        ];
+        assert_eq!(find_neighbor(1, Direction::Down, &monitors), Some(2));
+        assert_eq!(find_neighbor(2, Direction::Up,   &monitors), Some(1));
+        assert_eq!(find_neighbor(1, Direction::Up,   &monitors), None);
+        assert_eq!(find_neighbor(2, Direction::Down, &monitors), None);
+    }
+
+    #[test]
+    fn three_horizontal_picks_closest() {
+        let monitors = vec![
+            mon(1,    0, 0, 1920, 1080),
+            mon(2, 1920, 0, 1920, 1080),
+            mon(3, 3840, 0, 1920, 1080),
+        ];
+        // from middle, both directions available
+        assert_eq!(find_neighbor(2, Direction::Left,  &monitors), Some(1));
+        assert_eq!(find_neighbor(2, Direction::Right, &monitors), Some(3));
+        // from far right, only one left neighbour (closest = 2, not 1)
+        assert_eq!(find_neighbor(3, Direction::Left,  &monitors), Some(2));
+    }
+
+    #[test]
+    fn touching_work_areas_are_neighbours() {
+        // Simulates typical dual-monitor: work areas share an edge exactly.
+        let monitors = vec![
+            mon(1,    0, 8, 3840, 1032), // left monitor (e.g. with top taskbar)
+            mon(2, 3840, 8, 1920, 1032), // right monitor
+        ];
+        assert_eq!(find_neighbor(2, Direction::Left,  &monitors), Some(1));
+        assert_eq!(find_neighbor(1, Direction::Right, &monitors), Some(2));
+    }
 }

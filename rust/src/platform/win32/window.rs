@@ -1,9 +1,11 @@
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT as WINRECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::System::Console::GetConsoleWindow;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, IsWindowVisible, IsZoomed,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, IsZoomed,
     PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_CLOSE,
     WS_EX_TOOLWINDOW,
@@ -110,8 +112,23 @@ pub fn get_foreground_window() -> Option<u64> {
     if h.0.is_null() { None } else { Some(h.0 as u64) }
 }
 
+/// Reliably steal focus to `raw`, even when called from a WinEventHook
+/// callback where our process may not hold the foreground lock.
+/// Uses AttachThreadInput so SetForegroundWindow cannot be silently rejected.
 pub fn set_foreground_window(raw: u64) {
-    unsafe { let _ = SetForegroundWindow(to_hwnd(raw)); }
+    let hwnd = to_hwnd(raw);
+    unsafe {
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let cur_tid    = GetCurrentThreadId();
+        let attached = target_tid != 0
+            && target_tid != cur_tid
+            && AttachThreadInput(target_tid, cur_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(target_tid, cur_tid, false);
+        }
+    }
 }
 
 pub fn close_window(raw: u64) {

@@ -18,7 +18,17 @@ macro_rules! log {
 
 fn main() {
     // ── Logging ───────────────────────────────────────────────────────────────
+    // Write to hyprlent.log next to the exe; File::create truncates at startup.
+    let log_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("hyprlent.log")))
+        .unwrap_or_else(|| std::path::PathBuf::from("hyprlent.log"));
+    let log_file = std::fs::File::create(&log_path)
+        .expect("cannot create hyprlent.log");
     tracing_subscriber::fmt()
+        .with_writer(std::sync::Mutex::new(log_file))
+        .with_ansi(false)   // no ANSI colour codes in the file
+        .with_target(false) // no "hyprlent::platform::app_state:" prefix
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
