@@ -20,10 +20,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows,
     GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextW,
-    GetClassNameW, GetWindowRect, IsWindowVisible, IsZoomed, LWA_COLORKEY,
-    KillTimer, PostMessageW, PostThreadMessageW, RegisterClassExW, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    GetClassNameW, GetWindowRect, IDC_ARROW, IsWindowVisible, IsZoomed, LoadCursorW,
+    LWA_COLORKEY, KillTimer, PostMessageW, PostThreadMessageW, RegisterClassExW,
+    SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
     GWL_EXSTYLE, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE,
     SWP_NOZORDER, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WNDCLASSEXW, WM_CLOSE,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
@@ -410,7 +410,9 @@ static STRIP_CLASS: &[u16] = &[
 
 static STRIP_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 /// Maps strip overlay HWND → window title to display.
-static STRIP_TITLES: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+static STRIP_TITLES:  OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+/// Maps strip overlay HWND → managed window HWND (for click-to-focus).
+static STRIP_TARGET: OnceLock<Mutex<HashMap<u64, u64>>>   = OnceLock::new();
 
 fn ensure_strip_class() {
     STRIP_CLASS_REGISTERED.get_or_init(|| unsafe {
@@ -442,12 +444,16 @@ pub fn create_strip_window() -> Option<u64> {
     }
 }
 
-pub fn show_strip(raw: u64, rect: Rect, title: &str) {
+pub fn show_strip(raw: u64, rect: Rect, title: &str, managed: u64) {
     let h = to_hwnd(raw);
     STRIP_TITLES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock().unwrap()
         .insert(raw, title.to_string());
+    STRIP_TARGET
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock().unwrap()
+        .insert(raw, managed);
     unsafe {
         let _ = SetWindowPos(
             h,
@@ -503,9 +509,26 @@ pub fn park_window(raw: u64) {
 unsafe extern "system" fn strip_wnd_proc(
     hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
 ) -> LRESULT {
+    const WM_SETCURSOR:  u32 = 0x0020;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_PAINT:      u32 = 0x000F;
     const WM_ERASEBKGND: u32 = 0x0014;
     match msg {
+        WM_SETCURSOR => unsafe {
+            // Force arrow cursor — prevents the OS from showing a busy/wait cursor.
+            let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+            LRESULT(1)
+        },
+        WM_LBUTTONDOWN => unsafe {
+            // Switch focus to the managed window this strip represents.
+            let target = STRIP_TARGET.get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.get(&(hwnd.0 as u64)).copied());
+            if let Some(managed) = target {
+                let _ = SetForegroundWindow(to_hwnd(managed));
+            }
+            LRESULT(0)
+        },
         WM_ERASEBKGND => LRESULT(1), // handled in WM_PAINT
         WM_PAINT => unsafe {
             let mut ps = PAINTSTRUCT::default();
