@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT as WINRECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::System::Console::GetConsoleWindow;
@@ -6,14 +8,56 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_CLOSE,
-    WS_EX_TOOLWINDOW,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWL_EXSTYLE, SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT,
+    SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 
 use crate::core::model::Rect;
 
 fn to_hwnd(raw: u64) -> HWND { HWND(raw as usize as *mut _) }
+
+// ─── Foreground lock ──────────────────────────────────────────────────────────
+
+/// Original foreground lock timeout (milliseconds), saved at startup for restoration.
+static SAVED_FG_LOCK_TIMEOUT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Set the foreground lock timeout to 0 so SetForegroundWindow always succeeds,
+/// regardless of whether the target window's process has received recent input.
+/// This is standard practice for window managers (AutoHotkey, Komorebi, etc.).
+pub fn disable_foreground_lock() {
+    unsafe {
+        let mut timeout: u32 = 200; // Windows default
+        let _ = SystemParametersInfoW(
+            SPI_GETFOREGROUNDLOCKTIMEOUT, 0,
+            Some(&mut timeout as *mut u32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        SAVED_FG_LOCK_TIMEOUT.store(timeout, Ordering::Relaxed);
+        // Set to 0: lock expires immediately, any process can take foreground.
+        let _ = SystemParametersInfoW(
+            SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
+            None, // pvParam = NULL = timeout value 0
+            SPIF_SENDCHANGE,
+        );
+        tracing::info!("foreground lock timeout: {timeout}ms → 0ms");
+    }
+}
+
+/// Restore the foreground lock timeout saved by `disable_foreground_lock`.
+pub fn restore_foreground_lock() {
+    let timeout = SAVED_FG_LOCK_TIMEOUT.load(Ordering::Relaxed);
+    if timeout == u32::MAX { return; }
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
+            Some(timeout as usize as *mut _),
+            SPIF_SENDCHANGE,
+        );
+        tracing::info!("foreground lock timeout restored to {timeout}ms");
+    }
+}
 
 // ─── Window enumeration ───────────────────────────────────────────────────────
 
@@ -112,21 +156,30 @@ pub fn get_foreground_window() -> Option<u64> {
     if h.0.is_null() { None } else { Some(h.0 as u64) }
 }
 
-/// Reliably steal focus to `raw`, even when called from a WinEventHook
-/// callback where our process may not hold the foreground lock.
-/// Uses AttachThreadInput so SetForegroundWindow cannot be silently rejected.
+/// Set the foreground window, bypassing input focus restrictions.
+///
+/// Two mechanisms used in combination:
+/// 1. AttachThreadInput: attach OUR thread's input to the CURRENT foreground
+///    window's thread — this is the correct direction for SetForegroundWindow.
+/// 2. SPI_SETFOREGROUNDLOCKTIMEOUT=0 (set at startup by disable_foreground_lock):
+///    eliminates the foreground lock entirely, so SetForegroundWindow always
+///    succeeds regardless of recent input history.
 pub fn set_foreground_window(raw: u64) {
     let hwnd = to_hwnd(raw);
     unsafe {
-        let target_tid = GetWindowThreadProcessId(hwnd, None);
-        let cur_tid    = GetCurrentThreadId();
-        let attached = target_tid != 0
-            && target_tid != cur_tid
-            && AttachThreadInput(target_tid, cur_tid, true).as_bool();
+        // Attach OUR thread to the CURRENT foreground window's thread.
+        // This is the correct direction: we need our input queue unified with
+        // the window that currently holds the foreground before we can steal it.
+        let fg_hwnd = GetForegroundWindow();
+        let fg_tid  = GetWindowThreadProcessId(fg_hwnd, None);
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         if attached {
-            AttachThreadInput(target_tid, cur_tid, false);
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
 }

@@ -115,6 +115,11 @@ fn main() {
         if let Ok(mut s) = app.lock() { s.save_config(); }
     }
 
+    // Disable foreground lock so SetForegroundWindow always succeeds.
+    // Windows normally prevents focus-stealing after recent input; we need to
+    // bypass this as a window manager.  Restored on exit.
+    win32::disable_foreground_lock();
+
     // Apply display config (border colours & sizes) from loaded config
     if let Some(app) = APP.get() {
         if let Ok(s) = app.lock() { win32::apply_display_config(&s.config); }
@@ -201,6 +206,7 @@ fn main() {
         if let Ok(mut s) = app.lock() { s.restore_all(); }
     }
 
+    win32::restore_foreground_lock();
     win32::unhook(hooks);
     win32::unhook_keyboard(kb_hook);
 }
