@@ -384,17 +384,31 @@ impl AppState {
             }
         }
 
-        // Border always follows carousel.active — no deferred logic.
-        if let Some(border) = self.border_hwnd {
-            if let Some(active) = active_wid {
-                if let Some((_, target_rect)) = layout.iter().find(|(w, _)| *w == active) {
-                    log!("  border → 0x{:X} ({},{} {}x{})",
-                         active.0, target_rect.x, target_rect.y,
-                         target_rect.width, target_rect.height);
-                    win32::show_border(border, *target_rect);
+        // Border: only update when this monitor owns focus.
+        // With multiple monitors, apply_all_layouts() visits every monitor and
+        // each call would overwrite the border — the last one wins, which is
+        // wrong.  We guard by checking whether the focused (or nav-target)
+        // window lives on this monitor.
+        let focused_hmon = self.focus.nav_target
+            .and_then(|t| self.win_monitor.get(&t).copied())
+            .or_else(|| win32::get_foreground_window()
+                .and_then(|fg| self.win_monitor.get(&fg).copied()));
+        // If we can't determine the focused monitor (untracked foreground), fall
+        // back to updating — better a slightly wrong border than none at all.
+        let this_owns_focus = focused_hmon.map(|m| m == hmon).unwrap_or(true);
+
+        if this_owns_focus {
+            if let Some(border) = self.border_hwnd {
+                if let Some(active) = active_wid {
+                    if let Some((_, target_rect)) = layout.iter().find(|(w, _)| *w == active) {
+                        log!("  border → 0x{:X} ({},{} {}x{})",
+                             active.0, target_rect.x, target_rect.y,
+                             target_rect.width, target_rect.height);
+                        win32::show_border(border, *target_rect);
+                    }
+                } else {
+                    win32::hide_border(border);
                 }
-            } else {
-                win32::hide_border(border);
             }
         }
     }
