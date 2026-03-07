@@ -46,7 +46,7 @@ fn main() {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("hyprlent.toml")))
         .unwrap_or_else(|| std::path::PathBuf::from("hyprlent.toml"));
-    let (cfg, saved_tile_counts, saved_win_frac) = config::load(&config_path);
+    let (cfg, saved_tile_counts, saved_win_frac, saved_workspace) = config::load(&config_path);
     log!("=== Config ({}) ===", config_path.display());
     log!("  tile_count_default = {}", cfg.tile_count_default);
     for (k, v) in &saved_tile_counts {
@@ -61,6 +61,7 @@ fn main() {
 
     // ── Build initial state ───────────────────────────────────────────────────
     let console_hwnd = win32::get_console_window();
+    let reload_workspace = cfg.reload_last_workspace;
     let mut state = AppState::new(console_hwnd, cfg, config_path);
 
     // Use append (not insert_after_active) to preserve Z-order from EnumWindows
@@ -81,8 +82,13 @@ fn main() {
         log!("  [0x{:X}] mon={hmon} \"{}\"", w.hwnd, w.title);
     }
 
-    // Restore per-class win_frac from config.
+    // Restore per-exe win_frac from config.
     state.apply_saved_fracs(&saved_win_frac);
+
+    // Restore carousel order from last session (if enabled in config).
+    if reload_workspace {
+        state.apply_saved_workspace(&saved_workspace);
+    }
 
     // Restore per-monitor tile counts from config.
     // Build "x,y" → HMONITOR mapping from the monitors we discovered.

@@ -538,7 +538,7 @@ impl AppState {
         if mtime == self.config_mtime { return; }
         self.config_mtime = mtime;
 
-        let (new_cfg, _, _) = crate::config::load(&self.config_path);
+        let (new_cfg, _, _, _) = crate::config::load(&self.config_path);
         // Update animation engine if timing changed.
         if new_cfg.animation_ms != self.config.animation_ms
             || new_cfg.animation_easing != self.config.animation_easing
@@ -659,7 +659,18 @@ impl AppState {
             .filter(|(_, frac)| (**frac - DEFAULT_ACTIVE_FRAC).abs() > 0.01)
             .map(|(k, &v)| (k.clone(), v))
             .collect();
-        crate::config::save(&self.config_path, &self.config, &tc_by_key, &frac_by_exe);
+        // Save carousel order per monitor as a list of exe stems.
+        let mut workspace: HashMap<String, Vec<String>> = HashMap::new();
+        for (&hmon, carousel) in &self.carousels {
+            if let Some(r) = win32::get_monitor_work_area(hmon) {
+                let key = format!("{},{}", r.x, r.y);
+                let exes = carousel.windows().iter()
+                    .map(|wid| win32::get_window_exe_name(wid.0))
+                    .collect();
+                workspace.insert(key, exes);
+            }
+        }
+        crate::config::save(&self.config_path, &self.config, &tc_by_key, &frac_by_exe, &workspace);
         log!("config saved → {}", self.config_path.display());
     }
 
@@ -674,6 +685,37 @@ impl AppState {
                 log!("  restored win_frac 0x{hwnd:X} exe=\"{exe}\" frac={frac:.2}");
                 self.win_frac.insert(hwnd, frac);
             }
+        }
+    }
+
+    /// Reorder each monitor's carousel to match the saved workspace order.
+    /// Windows not found in the saved list are left at the end.
+    /// Called once at startup after all windows have been tracked.
+    pub fn apply_saved_workspace(&mut self, saved: &HashMap<String, Vec<String>>) {
+        // Build a map from monitor work-area key to HMONITOR.
+        let key_to_hmon: HashMap<String, isize> = self.carousels.keys()
+            .filter_map(|&hmon| {
+                win32::get_monitor_work_area(hmon)
+                    .map(|r| (format!("{},{}", r.x, r.y), hmon))
+            })
+            .collect();
+        for (key, exe_order) in saved {
+            let Some(&hmon) = key_to_hmon.get(key) else { continue };
+            let Some(carousel) = self.carousels.get_mut(&hmon) else { continue };
+            // Map each saved exe name to a WindowId, consuming matches in order.
+            let mut candidates: Vec<(String, WindowId)> = carousel.windows().iter()
+                .map(|&wid| (win32::get_window_exe_name(wid.0), wid))
+                .collect();
+            let mut ordered = Vec::new();
+            for want_exe in exe_order {
+                if let Some(pos) = candidates.iter().position(|(exe, _)| exe == want_exe) {
+                    ordered.push(candidates.remove(pos).1);
+                }
+            }
+            // Append windows not present in the saved order.
+            ordered.extend(candidates.into_iter().map(|(_, wid)| wid));
+            carousel.reorder(&ordered);
+            log!("  workspace restored mon={hmon} ({key}) order={exe_order:?}");
         }
     }
 

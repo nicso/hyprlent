@@ -107,6 +107,11 @@ pub struct Config {
     /// Use the process name without extension, e.g. "Spotify", "Discord".
     #[serde(default)]
     pub exclude_exes: Vec<String>,
+
+    /// When true, restore the carousel order from the previous session at startup.
+    /// Default false — windows appear in Z-order as enumerated by the OS.
+    #[serde(default)]
+    pub reload_last_workspace: bool,
 }
 
 fn default_strip_font_size()   -> i32    { 14 }
@@ -146,7 +151,8 @@ impl Default for Config {
             strip_text_margin:   default_strip_text_margin(),
             animation_ms:        default_animation_ms(),
             animation_easing:    default_animation_easing(),
-            exclude_exes:        Vec::new(),
+            exclude_exes:          Vec::new(),
+            reload_last_workspace: false,
         }
     }
 }
@@ -163,27 +169,31 @@ struct TomlFile {
     /// invalidated only if the monitor arrangement changes).
     #[serde(default)]
     pub tile_counts: HashMap<String, usize>,
-    /// Per-window-class active-fraction overrides (grow/shrink hotkeys).
-    /// Key = Win32 class name (e.g. "Chrome_WidgetWin_1").
-    /// Only non-default values are stored.
+    /// Per-exe active-fraction overrides (grow/shrink hotkeys).
+    /// Key = exe stem (e.g. "chrome"). Only non-default values are stored.
     #[serde(default)]
     pub win_frac: HashMap<String, f32>,
+    /// Saved carousel order per monitor.
+    /// Key = "x,y" of the monitor work-area origin.
+    /// Value = ordered list of exe stems; used to restore window order on next launch.
+    #[serde(default)]
+    pub workspace: HashMap<String, Vec<String>>,
 }
 
 // ─── I/O ──────────────────────────────────────────────────────────────────────
 
 /// Load config from `path`.  Missing file → all defaults.  Parse error → log
 /// and fall back to defaults.
-pub fn load(path: &Path) -> (Config, HashMap<String, usize>, HashMap<String, f32>) {
+pub fn load(path: &Path) -> (Config, HashMap<String, usize>, HashMap<String, f32>, HashMap<String, Vec<String>>) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => return (Config::default(), HashMap::new(), HashMap::new()),
+        Err(_) => return (Config::default(), HashMap::new(), HashMap::new(), HashMap::new()),
     };
     match toml::from_str::<TomlFile>(&text) {
-        Ok(f)  => (f.config, f.tile_counts, f.win_frac),
+        Ok(f)  => (f.config, f.tile_counts, f.win_frac, f.workspace),
         Err(e) => {
             eprintln!("[hypr] config parse error in {}: {e}", path.display());
-            (Config::default(), HashMap::new(), HashMap::new())
+            (Config::default(), HashMap::new(), HashMap::new(), HashMap::new())
         }
     }
 }
@@ -194,11 +204,13 @@ pub fn save(
     config: &Config,
     tile_counts: &HashMap<String, usize>,
     win_frac: &HashMap<String, f32>,
+    workspace: &HashMap<String, Vec<String>>,
 ) {
     let f = TomlFile {
         config: config.clone(),
         tile_counts: tile_counts.clone(),
         win_frac: win_frac.clone(),
+        workspace: workspace.clone(),
     };
     match toml::to_string_pretty(&f) {
         Ok(text) => {

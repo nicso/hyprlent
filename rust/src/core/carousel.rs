@@ -109,6 +109,25 @@ impl Carousel {
         self.windows.push(id);
     }
 
+    /// Reorder windows to match `order` as closely as possible.
+    /// Windows absent from `order` are appended at the end.
+    /// The active window stays active after reordering.
+    pub fn reorder(&mut self, order: &[WindowId]) {
+        let active_wid = self.windows.get(self.active_index).copied();
+        let mut remaining: Vec<WindowId> = self.windows.clone();
+        let mut result = Vec::with_capacity(self.windows.len());
+        for &want in order {
+            if let Some(pos) = remaining.iter().position(|&w| w == want) {
+                result.push(remaining.remove(pos));
+            }
+        }
+        result.extend(remaining);
+        self.windows = result;
+        self.active_index = active_wid
+            .and_then(|w| self.windows.iter().position(|&x| x == w))
+            .unwrap_or(0);
+    }
+
     /// Force active index — only for tests.
     #[cfg(test)]
     pub fn set_active_index(&mut self, idx: usize) {
