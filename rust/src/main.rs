@@ -125,10 +125,10 @@ fn main() {
         if let Ok(s) = app.lock() { win32::apply_display_config(&s.config); }
     }
 
-    // Apply initial layout
+    // Apply initial layout — snap immediately, no animation at startup.
     log!("=== Layout initial ===");
     if let Some(app) = APP.get() {
-        if let Ok(mut s) = app.lock() { s.apply_all_layouts(); }
+        if let Ok(mut s) = app.lock() { s.apply_all_layouts_immediate(); }
     }
 
     // ── Ctrl+C → clean exit ───────────────────────────────────────────────────

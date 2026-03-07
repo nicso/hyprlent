@@ -328,10 +328,12 @@ impl AppState {
                      wid.0, win32::get_window_title_raw(wid.0),
                      rect.x, rect.y, rect.width, rect.height);
                 // Start/redirect animation from current position to target.
-                // Falls back to the target rect itself if get_window_rect fails.
                 let from = self.animation.current_rect(wid.0)
                     .or_else(|| win32::get_window_rect(wid.0))
                     .unwrap_or(*rect);
+                // Never animate from a parked/off-screen position (x or y < -1000):
+                // that would slide the window in from -32000 which looks terrible.
+                let from = if from.x < -1000 || from.y < -1000 { *rect } else { from };
                 self.animation.set_target(wid.0, from, *rect);
                 // Snap immediately when animation is disabled (duration=0)
                 // or when there is no position change.
@@ -388,6 +390,15 @@ impl AppState {
         for hmon in hmons { self.apply_layout(hmon); }
     }
 
+    /// Apply initial layout with no animation — used at startup so windows snap
+    /// to their positions immediately and the border is correctly placed from frame 0.
+    pub fn apply_all_layouts_immediate(&mut self) {
+        let saved = self.animation.duration;
+        self.animation.duration = Duration::ZERO;
+        self.apply_all_layouts();
+        self.animation.duration = saved;
+    }
+
     /// Called at ~60fps. Advances animations and handles nav confirmation / timeout.
     pub fn tick(&mut self) {
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
@@ -396,6 +407,24 @@ impl AppState {
         // Apply interpolated positions for all in-flight animations.
         for (id, rect) in self.animation.tick() {
             win32::set_window_pos(id, rect);
+        }
+
+        // Keep border in sync with the active window's animated position.
+        // Without this the border snaps to the target while the window is still
+        // mid-animation, making the border larger/smaller than the actual window.
+        if !self.animation.is_idle() {
+            if let Some(border) = self.border_hwnd {
+                // nav_target takes priority (navigation in flight);
+                // otherwise follow the OS foreground window if tracked.
+                let active = self.focus.nav_target
+                    .or_else(|| win32::get_foreground_window()
+                        .filter(|h| self.win_monitor.contains_key(h)));
+                if let Some(hwnd) = active {
+                    if let Some(rect) = self.animation.current_rect(hwnd) {
+                        win32::show_border(border, rect);
+                    }
+                }
+            }
         }
 
         // Timeout: 500ms — generous, SetForegroundWindow should confirm within 1-2 frames.
