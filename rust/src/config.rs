@@ -66,6 +66,10 @@ pub struct Config {
     #[serde(default = "default_border_width")]
     pub border_width: i32,
 
+    /// Corner radius for the border overlay (logical pixels). 0 = square corners.
+    #[serde(default)]
+    pub border_radius: i32,
+
     #[serde(default = "default_strip_border_color")]
     pub strip_border_color: HexColor,
 
@@ -75,8 +79,21 @@ pub struct Config {
     #[serde(default = "default_strip_bg")]
     pub strip_bg_color: HexColor,
 
+    /// Alternate background colour for even-indexed strips. Defaults to strip_bg_color.
+    #[serde(default = "default_strip_bg_alt")]
+    pub strip_bg_color_alt: HexColor,
+
     #[serde(default = "default_strip_fg")]
     pub strip_fg_color: HexColor,
+
+    /// Font size for strip text (logical pixels, DPI-scaled at runtime). Default 14.
+    #[serde(default = "default_strip_font_size")]
+    pub strip_font_size: i32,
+
+    /// Left margin of strip text in reading direction (= distance from bottom of strip).
+    /// Default 4.
+    #[serde(default = "default_strip_text_margin")]
+    pub strip_text_margin: i32,
 
     /// Animation duration in milliseconds. 0 = instant snap.
     #[serde(default = "default_animation_ms")]
@@ -92,6 +109,8 @@ pub struct Config {
     pub exclude_exes: Vec<String>,
 }
 
+fn default_strip_font_size()   -> i32    { 14 }
+fn default_strip_text_margin() -> i32    { 4 }
 fn default_animation_ms()     -> u32    { 150 }
 fn default_animation_easing() -> String { "ease_in_out".to_string() }
 fn default_tile_count()    -> usize    { 1 }
@@ -104,7 +123,8 @@ fn default_border_width()        -> i32      { 3 }
 fn default_strip_border_color()  -> HexColor { HexColor::from_rgb_str("#FFCC00").unwrap() }
 fn default_strip_border_width()  -> i32      { 1 }
 fn default_strip_bg()            -> HexColor { HexColor::from_rgb_str("#282828").unwrap() }
-fn default_strip_fg()      -> HexColor { HexColor::from_rgb_str("#C8C8C8").unwrap() }
+fn default_strip_bg_alt()        -> HexColor { HexColor::from_rgb_str("#282828").unwrap() }
+fn default_strip_fg()            -> HexColor { HexColor::from_rgb_str("#C8C8C8").unwrap() }
 
 impl Default for Config {
     fn default() -> Self {
@@ -116,10 +136,14 @@ impl Default for Config {
             strip_stack_gap:     default_strip_stack_gap(),
             border_color:        default_border_color(),
             border_width:        default_border_width(),
+            border_radius:       0,
             strip_border_color:  default_strip_border_color(),
             strip_border_width:  default_strip_border_width(),
             strip_bg_color:      default_strip_bg(),
+            strip_bg_color_alt:  default_strip_bg_alt(),
             strip_fg_color:      default_strip_fg(),
+            strip_font_size:     default_strip_font_size(),
+            strip_text_margin:   default_strip_text_margin(),
             animation_ms:        default_animation_ms(),
             animation_easing:    default_animation_easing(),
             exclude_exes:        Vec::new(),

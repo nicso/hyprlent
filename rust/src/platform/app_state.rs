@@ -50,6 +50,10 @@ pub struct AppState {
     pub animation:     AnimationEngine,
     /// Mosaic viewport start per monitor — persisted across layouts for minimal-shift.
     pub vp_starts:     HashMap<isize, usize>,
+    /// Last-known mtime of the config file — used for hot reload.
+    config_mtime:      Option<std::time::SystemTime>,
+    /// Instant of the last mtime check — we only poll once per second.
+    reload_last_check: std::time::Instant,
 }
 
 impl AppState {
@@ -69,6 +73,9 @@ impl AppState {
             border_hwnd:    win32::create_border_window(),
             strips:         HashMap::new(),
             original_rects: HashMap::new(),
+            config_mtime: std::fs::metadata(&config_path)
+                .and_then(|m| m.modified()).ok(),
+            reload_last_check: std::time::Instant::now(),
             config,
             config_path,
             animation,
@@ -403,7 +410,7 @@ impl AppState {
         {
             let scale = win32::dpi_scale(hmon);
             let border_w  = (self.config.border_width as f32 * scale).round() as i32;
-            let font_h    = (14.0_f32 * scale).round() as i32;
+            let font_h    = (self.config.strip_font_size as f32 * scale).round() as i32;
             win32::set_scaled_sizes(border_w, font_h);
         }
 
@@ -458,7 +465,7 @@ impl AppState {
                 }
                 win32::park_window(wid.0);
                 if let Some(bh) = self.strips.get(&hmon).and_then(|p| p.get(bx)).copied() {
-                    win32::show_strip(bh, *rect, &title, wid.0);
+                    win32::show_strip(bh, *rect, &title, wid.0, bx % 2 == 1);
                 }
                 bx += 1;
             }
@@ -519,8 +526,38 @@ impl AppState {
         self.animation.duration = saved;
     }
 
+    /// Check if hyprlent.toml has changed and reload it if so.
+    /// Called from tick(); polls at most once per second to avoid FS overhead.
+    fn try_reload_config(&mut self) {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.reload_last_check).as_secs() < 1 { return; }
+        self.reload_last_check = now;
+
+        let mtime = std::fs::metadata(&self.config_path)
+            .and_then(|m| m.modified()).ok();
+        if mtime == self.config_mtime { return; }
+        self.config_mtime = mtime;
+
+        let (new_cfg, _, _) = crate::config::load(&self.config_path);
+        // Update animation engine if timing changed.
+        if new_cfg.animation_ms != self.config.animation_ms
+            || new_cfg.animation_easing != self.config.animation_easing
+        {
+            self.animation = crate::core::animation::AnimationEngine::new(
+                std::time::Duration::from_millis(new_cfg.animation_ms as u64),
+                crate::core::animation::Easing::from_str(&new_cfg.animation_easing),
+            );
+        }
+        self.config = new_cfg;
+        win32::apply_display_config(&self.config);
+        self.apply_all_layouts_immediate();
+        log!("config hot-reloaded");
+    }
+
     /// Called at ~60fps. Advances animations and handles nav confirmation / timeout.
     pub fn tick(&mut self) {
+        self.try_reload_config();
+
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
 
