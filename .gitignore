@@ -1,0 +1,11 @@
+# Runtime files (next to the exe)
+hyprlent.toml
+hyprlent.log
+
+# Rust build artifacts
+rust/target/
+
+# Editor
+.vscode/
+.idea/
+*.swp

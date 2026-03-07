@@ -17,6 +17,11 @@ macro_rules! log {
 }
 
 fn main() {
+    // ── DPI awareness ─────────────────────────────────────────────────────────
+    // Must be called before any monitor/window API.  Enables Per-Monitor v2 so
+    // all coordinates are physical pixels and each monitor has its own DPI.
+    win32::set_process_dpi_aware();
+
     // ── Logging ───────────────────────────────────────────────────────────────
     // Write to hyprlent.log next to the exe; File::create truncates at startup.
     let log_path = std::env::current_exe()
@@ -41,11 +46,14 @@ fn main() {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("hyprlent.toml")))
         .unwrap_or_else(|| std::path::PathBuf::from("hyprlent.toml"));
-    let (cfg, saved_tile_counts) = config::load(&config_path);
+    let (cfg, saved_tile_counts, saved_win_frac) = config::load(&config_path);
     log!("=== Config ({}) ===", config_path.display());
     log!("  tile_count_default = {}", cfg.tile_count_default);
     for (k, v) in &saved_tile_counts {
         log!("  tile_counts[\"{k}\"] = {v}");
+    }
+    for (k, v) in &saved_win_frac {
+        log!("  win_frac[\"{k}\"] = {v:.2}");
     }
 
     // ── Snapshot existing windows ─────────────────────────────────────────────
@@ -58,16 +66,23 @@ fn main() {
     // Use append (not insert_after_active) to preserve Z-order from EnumWindows
     log!("=== Initialisation ({} fenêtres) ===", existing.len());
     for w in &existing {
+        if state.is_excluded(w.hwnd) {
+            let exe = win32::get_window_exe_name(w.hwnd);
+            log!("  [0x{:X}] SKIP exe=\"{exe}\" (excluded) \"{}\"", w.hwnd, w.title);
+            continue;
+        }
         let hmon = win32::get_monitor_for_window(w.hwnd);
         let c: &mut Carousel = state.carousels.entry(hmon).or_insert_with(Carousel::new);
         c.append(WindowId(w.hwnd));
         state.win_monitor.insert(w.hwnd, hmon);
-        // Save original rect so we can restore it on exit
         if let Some(r) = win32::get_window_rect(w.hwnd) {
             state.original_rects.insert(w.hwnd, r);
         }
         log!("  [0x{:X}] mon={hmon} \"{}\"", w.hwnd, w.title);
     }
+
+    // Restore per-class win_frac from config.
+    state.apply_saved_fracs(&saved_win_frac);
 
     // Restore per-monitor tile counts from config.
     // Build "x,y" → HMONITOR mapping from the monitors we discovered.
@@ -125,10 +140,10 @@ fn main() {
         if let Ok(s) = app.lock() { win32::apply_display_config(&s.config); }
     }
 
-    // Apply initial layout
+    // Apply initial layout — snap immediately, no animation at startup.
     log!("=== Layout initial ===");
     if let Some(app) = APP.get() {
-        if let Ok(mut s) = app.lock() { s.apply_all_layouts(); }
+        if let Ok(mut s) = app.lock() { s.apply_all_layouts_immediate(); }
     }
 
     // ── Ctrl+C → clean exit ───────────────────────────────────────────────────
@@ -146,6 +161,7 @@ fn main() {
     log!("  Win+Shift+[D/T]        — agrandir / rétrécir");
     log!("  Win+Ctrl+[R/I]         — swap dans le strip");
     log!("  Win+Alt+[R/I/D/T]      — focus monitor");
+    log!("  Win+Alt+Ctrl+[R/I/D/T] — envoyer fenetre sur un autre écran");
     log!("  Win+Shift+[1-4]        — nombre de tiles");
     log!("  Win+Shift+Q            — fermer");
 

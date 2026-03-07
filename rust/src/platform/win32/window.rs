@@ -2,16 +2,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT as WINRECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Console::GetConsoleWindow;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, IsZoomed,
     PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
     GWL_EXSTYLE, SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT,
-    SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+    SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WS_EX_TOOLWINDOW,
+    HWND_NOTOPMOST, HWND_TOPMOST,
 };
 
 use crate::core::model::Rect;
@@ -107,6 +113,43 @@ fn window_class(hwnd: HWND) -> String {
 pub fn get_window_class_raw(raw: u64) -> String { window_class(to_hwnd(raw)) }
 pub fn get_window_title_raw(raw: u64) -> String { window_title(to_hwnd(raw)) }
 
+/// Returns the process executable stem for `hwnd` (e.g. `"Code"` for VS Code,
+/// `"WindowsTerminal"` for Windows Terminal).  Falls back to an empty string
+/// if the process cannot be queried (system/protected processes).
+pub fn get_window_exe_name(raw: u64) -> String {
+    let h = to_hwnd(raw);
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == 0 { return String::new(); }
+
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(proc);
+
+        if ok.is_ok() && len > 0 {
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            std::path::Path::new(&full)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
 /// True when DWM has "cloaked" the window (UWP in background, virtual-desktop
 /// hidden windows, certain shell hosts).
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -145,6 +188,21 @@ pub fn is_valid_window(raw: u64) -> bool {
         if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 { return false; }
         if is_cloaked(h) { return false; }
         if window_title(h).is_empty() { return false; }
+        let class = window_class(h);
+        if EXCLUDED_CLASSES.iter().any(|&c| class == c) { return false; }
+        true
+    }
+}
+
+/// Looser validity check for windows actively taking focus.
+/// Same as `is_valid_window` but does NOT require a non-empty title — the
+/// title may not be set yet at the moment EVENT_SYSTEM_FOREGROUND fires.
+pub fn is_manageable_window(raw: u64) -> bool {
+    let h = to_hwnd(raw);
+    unsafe {
+        if !IsWindowVisible(h).as_bool() { return false; }
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 { return false; }
+        if is_cloaked(h) { return false; }
         let class = window_class(h);
         if EXCLUDED_CLASSES.iter().any(|&c| class == c) { return false; }
         true
@@ -216,6 +274,77 @@ pub fn get_window_rect(raw: u64) -> Option<Rect> {
         } else {
             None
         }
+    }
+}
+
+/// Apply multiple window positions atomically using DeferWindowPos.
+///
+/// All moves are committed in a single EndDeferWindowPos call — Windows
+/// redraws everything at once, eliminating the frame-by-frame flicker that
+/// occurs when positions are applied one by one in a loop.
+///
+/// Falls back silently to individual `set_window_pos` calls if the deferred
+/// handle cannot be allocated (system resource exhaustion).
+pub fn apply_window_positions(positions: &[(u64, Rect)]) {
+    if positions.is_empty() { return; }
+    unsafe {
+        // Unmaximize any maximized windows before the batch (same as set_window_pos).
+        for &(raw, _) in positions {
+            let h = to_hwnd(raw);
+            if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+        }
+
+        let mut hdwp = match BeginDeferWindowPos(positions.len() as i32) {
+            Ok(h)  => h,
+            Err(_) => {
+                // Fallback: apply one by one.
+                for &(raw, rect) in positions { set_window_pos(raw, rect); }
+                return;
+            }
+        };
+
+        for &(raw, rect) in positions {
+            match DeferWindowPos(
+                hdwp, to_hwnd(raw), None,
+                rect.x, rect.y, rect.width, rect.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) {
+                Ok(h)  => hdwp = h,
+                Err(_) => {
+                    tracing::warn!("DeferWindowPos failed for 0x{raw:X}");
+                }
+            }
+        }
+
+        if let Err(e) = EndDeferWindowPos(hdwp) {
+            tracing::warn!("EndDeferWindowPos failed: {e:?}");
+        }
+    }
+}
+
+/// Set a window as true fullscreen: HWND_TOPMOST + full monitor rect (covers taskbar).
+pub fn make_window_fullscreen(raw: u64, rect: Rect) {
+    let h = to_hwnd(raw);
+    unsafe {
+        if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+        let _ = SetWindowPos(
+            h, HWND_TOPMOST,
+            rect.x, rect.y, rect.width, rect.height,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Remove the HWND_TOPMOST flag set by `make_window_fullscreen`.
+/// The window's position is left unchanged — apply_layout will reposition it.
+pub fn restore_window_from_fullscreen(raw: u64) {
+    let h = to_hwnd(raw);
+    unsafe {
+        let _ = SetWindowPos(
+            h, HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 

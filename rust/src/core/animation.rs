@@ -123,7 +123,6 @@ impl AnimationEngine {
         out
     }
 
-    pub fn is_idle(&self)             -> bool         { self.active.is_empty() }
     pub fn is_animating(&self, id: u64) -> bool       { self.active.contains_key(&id) }
 
     /// Current interpolated position for `id`, or `None` if not animating.

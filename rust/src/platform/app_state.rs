@@ -2,22 +2,35 @@ use crate::log;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::config::Config;
+use crate::core::animation::{AnimationEngine, Easing};
 use crate::core::carousel::Carousel;
 use crate::core::focus::{FocusMachine, OnForegroundDecision, TickHealResult};
-use crate::core::layout::compute_layout;
+use crate::core::layout::{compute_layout, compute_viewport_start, DEFAULT_ACTIVE_FRAC};
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
 use super::win32;
 
 pub static APP: OnceLock<Mutex<AppState>> = OnceLock::new();
 
-const FRAC_STEPS: &[f32] = &[1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0];
+/// Sentinel value for win_frac meaning "true fullscreen" (covers taskbar, HWND_TOPMOST).
+const FRAC_FULLSCREEN: f32 = 2.0;
+
+/// Discrete grow/shrink steps for the active-window fraction.
+/// 0.33–0.75  → mosaic split ratios
+/// 1.0        → active fills tile area, others become strips (carousel-like)
+/// FRAC_FULLSCREEN → true fullscreen covering the entire monitor
+/// Shrinking below 0.33 removes the window from tiling management.
+const FRAC_STEPS: &[f32] = &[0.33, 0.5, 0.60, 0.75, 1.0, FRAC_FULLSCREEN];
 
 pub struct AppState {
     pub carousels:     HashMap<isize, Carousel>,
     pub win_monitor:   HashMap<u64, isize>,
     pub win_frac:      HashMap<u64, f32>,
+    /// Per-class canonical frac — loaded from config, updated by grow/shrink,
+    /// applied to every new window when it is first tracked.
+    pub class_fracs:   HashMap<String, f32>,
     pub tile_counts:   HashMap<isize, usize>,
     /// HWND of our own console — never tracked.
     pub console_hwnd:  Option<u64>,
@@ -33,27 +46,61 @@ pub struct AppState {
     pub config:        Config,
     /// Path to hyprlent.toml — used by save_config().
     pub config_path:   PathBuf,
+    /// In-flight window animations (tiles only).
+    pub animation:     AnimationEngine,
+    /// Mosaic viewport start per monitor — persisted across layouts for minimal-shift.
+    pub vp_starts:     HashMap<isize, usize>,
+    /// Last-known mtime of the config file — used for hot reload.
+    config_mtime:      Option<std::time::SystemTime>,
+    /// Instant of the last mtime check — we only poll once per second.
+    reload_last_check: std::time::Instant,
 }
 
 impl AppState {
     pub fn new(console_hwnd: Option<u64>, config: Config, config_path: PathBuf) -> Self {
+        let animation = AnimationEngine::new(
+            Duration::from_millis(config.animation_ms as u64),
+            Easing::from_str(&config.animation_easing),
+        );
         Self {
             carousels:      HashMap::new(),
             win_monitor:    HashMap::new(),
             win_frac:       HashMap::new(),
+            class_fracs:    HashMap::new(),
             tile_counts:    HashMap::new(),
             console_hwnd,
             focus:          FocusMachine::new(),
             border_hwnd:    win32::create_border_window(),
             strips:         HashMap::new(),
             original_rects: HashMap::new(),
+            config_mtime: std::fs::metadata(&config_path)
+                .and_then(|m| m.modified()).ok(),
+            reload_last_check: std::time::Instant::now(),
             config,
             config_path,
+            animation,
+            vp_starts: HashMap::new(),
         }
     }
 
-    fn layout_params(&self) -> crate::core::layout::LayoutParams {
-        crate::core::layout::LayoutParams::from_config(&self.config)
+    /// Returns true if `hwnd`'s executable is in the user's exclusion list.
+    pub fn is_excluded(&self, hwnd: u64) -> bool {
+        if self.config.exclude_exes.is_empty() { return false; }
+        let exe = win32::get_window_exe_name(hwnd);
+        if exe.is_empty() { return false; }
+        self.config.exclude_exes.iter()
+            .any(|e| e.eq_ignore_ascii_case(&exe))
+    }
+
+    fn layout_params(&self, hmon: isize) -> crate::core::layout::LayoutParams {
+        let scale = win32::dpi_scale(hmon);
+        let cfg = &self.config;
+        crate::core::layout::LayoutParams {
+            strip_w:         (cfg.strip_width        as f32 * scale).round() as i32,
+            strip_gap:       (cfg.strip_gap          as f32 * scale).round() as i32,
+            strip_stack_gap: (cfg.strip_stack_gap    as f32 * scale).round() as i32,
+            active_frac:     crate::core::layout::DEFAULT_ACTIVE_FRAC,
+        }
     }
 
     // ─── Event handlers ───────────────────────────────────────────────────────
@@ -94,13 +141,26 @@ impl AppState {
             OnForegroundDecision::Process => {}
         }
 
-        if !win32::is_valid_window(hwnd) { return; }
+        // New windows: use a lenient check (no title required) — the title may
+        // not be set yet at the moment EVENT_SYSTEM_FOREGROUND fires, but the
+        // window actively taking focus is almost certainly a real app window.
+        // Known windows: full validity check (invisible/cloaked windows stop being managed).
+        if self.win_monitor.contains_key(&hwnd) {
+            if !win32::is_valid_window(hwnd) { return; }
+        } else {
+            if !win32::is_manageable_window(hwnd) { return; }
+        }
         let hmon = win32::get_monitor_for_window(hwnd);
 
         if !self.win_monitor.contains_key(&hwnd) {
             // ── New window ──────────────────────────────────────────────────
             let class = win32::get_window_class_raw(hwnd);
             let title = win32::get_window_title_raw(hwnd);
+            if self.is_excluded(hwnd) {
+                let exe = win32::get_window_exe_name(hwnd);
+                log!("on_foreground SKIP 0x{hwnd:X} exe=\"{exe}\" (excluded)");
+                return;
+            }
             log!("on_foreground NEW  0x{hwnd:X} mon={hmon} class=\"{class}\" \"{title}\"");
             if let Some(r) = win32::get_window_rect(hwnd) {
                 self.original_rects.entry(hwnd).or_insert(r);
@@ -108,6 +168,7 @@ impl AppState {
             let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
             c.insert_after_active(WindowId(hwnd));
             self.win_monitor.insert(hwnd, hmon);
+            self.apply_class_frac(hwnd);
             if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
             self.apply_layout(hmon);
             self.focus.set_last_focused(hwnd);
@@ -161,6 +222,7 @@ impl AppState {
 
     pub fn on_destroyed(&mut self, hwnd: u64) {
         self.focus.on_destroyed(hwnd);
+        self.animation.clear(hwnd);
         if let Some(hmon) = self.win_monitor.remove(&hwnd) {
             log!("on_destroyed 0x{hwnd:X} mon={hmon}");
             self.win_frac.remove(&hwnd);
@@ -237,30 +299,34 @@ impl AppState {
 
     pub fn grow(&mut self) {
         let Some((hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
-        let frac = self.win_frac.get(&hwnd).copied().unwrap_or(1.0);
-        let next = FRAC_STEPS.iter().find(|&&f| f > frac + 0.01).copied().unwrap_or(1.0);
+        let frac = self.win_frac.get(&hwnd).copied().unwrap_or(DEFAULT_ACTIVE_FRAC);
+        let next = FRAC_STEPS.iter().find(|&&f| f > frac + 0.01).copied().unwrap_or(*FRAC_STEPS.last().unwrap());
         log!("grow 0x{hwnd:X} {frac:.2} → {next:.2}");
         self.win_frac.insert(hwnd, next);
+        let exe = win32::get_window_exe_name(hwnd);
+        if !exe.is_empty() { self.class_fracs.insert(exe, next); }
         self.apply_layout(hmon);
+        self.save_config();
     }
 
     pub fn shrink(&mut self) {
         let Some((hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
-        let frac = self.win_frac.get(&hwnd).copied().unwrap_or(1.0);
+        let frac = self.win_frac.get(&hwnd).copied().unwrap_or(DEFAULT_ACTIVE_FRAC);
         match FRAC_STEPS.iter().rev().find(|&&f| f < frac - 0.01).copied() {
             Some(f) => {
                 log!("shrink 0x{hwnd:X} {frac:.2} → {f:.2}");
+                // Leaving fullscreen: remove HWND_TOPMOST before re-tiling.
+                if frac >= FRAC_FULLSCREEN {
+                    win32::restore_window_from_fullscreen(hwnd);
+                }
                 self.win_frac.insert(hwnd, f);
+                let exe = win32::get_window_exe_name(hwnd);
+                if !exe.is_empty() { self.class_fracs.insert(exe, f); }
                 self.apply_layout(hmon);
+                self.save_config();
             }
             None => {
-                log!("shrink 0x{hwnd:X} → remove");
-                self.win_frac.remove(&hwnd);
-                self.win_monitor.remove(&hwnd);
-                if let Some(c) = self.carousels.get_mut(&hmon) {
-                    c.remove(WindowId(hwnd));
-                }
-                self.apply_layout(hmon);
+                log!("shrink 0x{hwnd:X} {frac:.2} → already at minimum, no-op");
             }
         }
     }
@@ -294,7 +360,7 @@ impl AppState {
         let mode = if tile_count <= 1 { DisplayMode::Carousel }
                    else { DisplayMode::Mosaic { tile_count } };
 
-        let (layout, active_wid) = {
+        let (layout, active_wid, active_frac, strip_w) = {
             let carousel = match self.carousels.get(&hmon) {
                 Some(c) if !c.is_empty() => c,
                 _ => return,
@@ -302,23 +368,89 @@ impl AppState {
             log!("apply_layout mon={hmon} screen=({},{} {}x{}) active={} n={} {:?}",
                  screen.x, screen.y, screen.width, screen.height,
                  carousel.active_index(), carousel.len(), mode);
+            let active_frac = carousel.active()
+                .and_then(|w| self.win_frac.get(&w.0).copied())
+                .unwrap_or(DEFAULT_ACTIVE_FRAC);
+            let mut params = self.layout_params(hmon);
+            params.active_frac = active_frac;
+            let strip_w = params.strip_w;
+            let prev_vp = self.vp_starts.get(&hmon).copied().unwrap_or(0);
             let layout = compute_layout(carousel, screen, mode,
                                        self.config.strip_vertical_stack,
-                                       self.layout_params());
+                                       params,
+                                       prev_vp);
+            // Persist updated viewport start for next layout call.
+            if let DisplayMode::Mosaic { tile_count } = mode {
+                let n  = carousel.len();
+                let tc = tile_count.min(n).max(1);
+                self.vp_starts.insert(hmon, compute_viewport_start(
+                    carousel.active_index(), tc, n, prev_vp,
+                ));
+            }
             let active_wid = carousel.active();
-            (layout, active_wid)
+            (layout, active_wid, active_frac, strip_w)
         };
 
+        // Restore any window on this monitor that was fullscreen but is no longer
+        // the active window (e.g. user navigated away while in fullscreen).
+        if let Some(active) = active_wid {
+            let to_restore: Vec<u64> = self.win_frac.iter()
+                .filter(|(hwnd, frac)| **frac >= FRAC_FULLSCREEN && **hwnd != active.0
+                    && self.win_monitor.get(*hwnd).copied() == Some(hmon))
+                .map(|(hwnd, _)| *hwnd)
+                .collect();
+            for hwnd in to_restore {
+                log!("  un-fullscreen (navigate-away) 0x{hwnd:X}");
+                // Keep win_frac — so navigating back restores fullscreen.
+                win32::restore_window_from_fullscreen(hwnd);
+            }
+        }
+
+        // Update DPI-scaled rendering values (border width, font) for this monitor.
+        {
+            let scale = win32::dpi_scale(hmon);
+            let border_w  = (self.config.border_width as f32 * scale).round() as i32;
+            let font_h    = (self.config.strip_font_size as f32 * scale).round() as i32;
+            win32::set_scaled_sizes(border_w, font_h);
+        }
+
+        // Collect tile snaps for atomic commit via DeferWindowPos.
+        let mut snap_batch: Vec<(u64, Rect)> = Vec::new();
         let mut bx = 0usize;
         for (wid, rect) in &layout {
-            let is_tile = rect.width > self.config.strip_width;
+            let is_tile = rect.width > strip_w;
             if is_tile {
+                // Fullscreen: active window with FRAC_FULLSCREEN — cover the entire
+                // monitor (including taskbar) and skip normal tile/animation logic.
+                if Some(*wid) == active_wid && active_frac >= FRAC_FULLSCREEN {
+                    self.animation.clear(wid.0);
+                    if let Some(full_rect) = win32::get_monitor_rect(hmon) {
+                        log!("  fullscreen 0x{:X} \"{}\" ({},{} {}x{})",
+                             wid.0, win32::get_window_title_raw(wid.0),
+                             full_rect.x, full_rect.y, full_rect.width, full_rect.height);
+                        win32::make_window_fullscreen(wid.0, full_rect);
+                    }
+                    continue;
+                }
+
                 let label = if Some(*wid) == active_wid { "active " } else { "tile   " };
                 log!("  {label} 0x{:X} \"{}\" ({},{} {}x{})",
                      wid.0, win32::get_window_title_raw(wid.0),
                      rect.x, rect.y, rect.width, rect.height);
-                win32::set_window_pos(wid.0, *rect);
+                // Start/redirect animation from current position to target.
+                let from = self.animation.current_rect(wid.0)
+                    .or_else(|| win32::get_window_rect(wid.0))
+                    .unwrap_or(*rect);
+                // Never animate from a parked/off-screen position (x or y < -1000).
+                let from = if from.x < -1000 || from.y < -1000 { *rect } else { from };
+                self.animation.set_target(wid.0, from, *rect);
+                // Queue for batch snap when animation is disabled or target unchanged.
+                if !self.animation.is_animating(wid.0) {
+                    snap_batch.push((wid.0, *rect));
+                }
             } else {
+                // Strip: clear any animation, park the real window off-screen.
+                self.animation.clear(wid.0);
                 let title = win32::get_window_title_raw(wid.0);
                 log!("  strip[{bx}] 0x{:X} \"{title}\" ({},{} {}x{})",
                      wid.0, rect.x, rect.y, rect.width, rect.height);
@@ -333,11 +465,13 @@ impl AppState {
                 }
                 win32::park_window(wid.0);
                 if let Some(bh) = self.strips.get(&hmon).and_then(|p| p.get(bx)).copied() {
-                    win32::show_strip(bh, *rect, &title, wid.0);
+                    win32::show_strip(bh, *rect, &title, wid.0, bx % 2 == 1);
                 }
                 bx += 1;
             }
         }
+        // Commit all snapped tile positions atomically — no per-window flicker.
+        win32::apply_window_positions(&snap_batch);
 
         // Hide unused strips from this monitor's pool.
         if let Some(pool) = self.strips.get(&hmon) {
@@ -346,17 +480,34 @@ impl AppState {
             }
         }
 
-        // Border always follows carousel.active — no deferred logic.
-        if let Some(border) = self.border_hwnd {
-            if let Some(active) = active_wid {
-                if let Some((_, target_rect)) = layout.iter().find(|(w, _)| *w == active) {
-                    log!("  border → 0x{:X} ({},{} {}x{})",
-                         active.0, target_rect.x, target_rect.y,
-                         target_rect.width, target_rect.height);
-                    win32::show_border(border, *target_rect);
+        // Border: only update when this monitor owns focus.
+        // With multiple monitors, apply_all_layouts() visits every monitor and
+        // each call would overwrite the border — the last one wins, which is
+        // wrong.  We guard by checking whether the focused (or nav-target)
+        // window lives on this monitor.
+        let focused_hmon = self.focus.nav_target
+            .and_then(|t| self.win_monitor.get(&t).copied())
+            .or_else(|| win32::get_foreground_window()
+                .and_then(|fg| self.win_monitor.get(&fg).copied()));
+        // If we can't determine the focused monitor (untracked foreground), fall
+        // back to updating — better a slightly wrong border than none at all.
+        let this_owns_focus = focused_hmon.map(|m| m == hmon).unwrap_or(true);
+
+        if this_owns_focus {
+            if let Some(border) = self.border_hwnd {
+                if active_frac >= FRAC_FULLSCREEN {
+                    // Fullscreen window covers everything — border would be invisible anyway.
+                    win32::hide_border(border);
+                } else if let Some(active) = active_wid {
+                    if let Some((_, target_rect)) = layout.iter().find(|(w, _)| *w == active) {
+                        log!("  border → 0x{:X} ({},{} {}x{})",
+                             active.0, target_rect.x, target_rect.y,
+                             target_rect.width, target_rect.height);
+                        win32::show_border(border, *target_rect);
+                    }
+                } else {
+                    win32::hide_border(border);
                 }
-            } else {
-                win32::hide_border(border);
             }
         }
     }
@@ -366,10 +517,76 @@ impl AppState {
         for hmon in hmons { self.apply_layout(hmon); }
     }
 
-    /// Called at ~60fps. Handles nav confirmation / timeout.
+    /// Apply initial layout with no animation — used at startup so windows snap
+    /// to their positions immediately and the border is correctly placed from frame 0.
+    pub fn apply_all_layouts_immediate(&mut self) {
+        let saved = self.animation.duration;
+        self.animation.duration = Duration::ZERO;
+        self.apply_all_layouts();
+        self.animation.duration = saved;
+    }
+
+    /// Check if hyprlent.toml has changed and reload it if so.
+    /// Called from tick(); polls at most once per second to avoid FS overhead.
+    fn try_reload_config(&mut self) {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.reload_last_check).as_secs() < 1 { return; }
+        self.reload_last_check = now;
+
+        let mtime = std::fs::metadata(&self.config_path)
+            .and_then(|m| m.modified()).ok();
+        if mtime == self.config_mtime { return; }
+        self.config_mtime = mtime;
+
+        let (new_cfg, _, _) = crate::config::load(&self.config_path);
+        // Update animation engine if timing changed.
+        if new_cfg.animation_ms != self.config.animation_ms
+            || new_cfg.animation_easing != self.config.animation_easing
+        {
+            self.animation = crate::core::animation::AnimationEngine::new(
+                std::time::Duration::from_millis(new_cfg.animation_ms as u64),
+                crate::core::animation::Easing::from_str(&new_cfg.animation_easing),
+            );
+        }
+        self.config = new_cfg;
+        win32::apply_display_config(&self.config);
+        self.apply_all_layouts_immediate();
+        log!("config hot-reloaded");
+    }
+
+    /// Called at ~60fps. Advances animations and handles nav confirmation / timeout.
     pub fn tick(&mut self) {
+        self.try_reload_config();
+
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
+
+        // Apply interpolated positions atomically — one DeferWindowPos batch per tick.
+        let animated = self.animation.tick();
+        win32::apply_window_positions(&animated);
+
+        // Keep border in sync with the active window's animated position.
+        // Without this the border snaps to the target while the window is still
+        // mid-animation, making the border larger/smaller than the actual window.
+        //
+        // We check `animated` directly (not `is_idle()` + `current_rect()`) because
+        // on the final frame tick() removes the finished animation before returning,
+        // so is_idle() becomes true and current_rect() returns None — leaving the
+        // border stuck at frame N-1's interpolated position instead of the target rect.
+        if !animated.is_empty() {
+            if let Some(border) = self.border_hwnd {
+                // nav_target takes priority (navigation in flight);
+                // otherwise follow the OS foreground window if tracked.
+                let active = self.focus.nav_target
+                    .or_else(|| win32::get_foreground_window()
+                        .filter(|h| self.win_monitor.contains_key(h)));
+                if let Some(hwnd) = active {
+                    if let Some(&(_, rect)) = animated.iter().find(|(id, _)| *id == hwnd) {
+                        win32::show_border(border, rect);
+                    }
+                }
+            }
+        }
 
         // Timeout: 500ms — generous, SetForegroundWindow should confirm within 1-2 frames.
         const NAV_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -403,6 +620,14 @@ impl AppState {
 
     /// Restore every tracked window to its original rect and hide all overlays.
     pub fn restore_all(&mut self) {
+        // Stop all animations before restoring — we want immediate snap.
+        self.animation = AnimationEngine::new(Duration::ZERO, Easing::Linear);
+        // Remove HWND_TOPMOST from any fullscreen windows before repositioning.
+        for (&hwnd, &frac) in &self.win_frac {
+            if frac >= FRAC_FULLSCREEN {
+                win32::restore_window_from_fullscreen(hwnd);
+            }
+        }
         if let Some(border) = self.border_hwnd {
             win32::hide_border(border);
         }
@@ -428,8 +653,37 @@ impl AppState {
                 tc_by_key.insert(format!("{},{}", r.x, r.y), count);
             }
         }
-        crate::config::save(&self.config_path, &self.config, &tc_by_key);
+        // class_fracs is the canonical source — filter out default values to keep
+        // the TOML clean, but keep all non-default fracs including fullscreen.
+        let frac_by_class: HashMap<String, f32> = self.class_fracs.iter()
+            .filter(|(_, frac)| (**frac - DEFAULT_ACTIVE_FRAC).abs() > 0.01)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        crate::config::save(&self.config_path, &self.config, &tc_by_key, &frac_by_class);
         log!("config saved → {}", self.config_path.display());
+    }
+
+    /// Load previously-saved per-class fracs and apply them to all currently
+    /// tracked windows.  Also seeds `class_fracs` so new windows that open
+    /// later automatically receive the right frac.
+    pub fn apply_saved_fracs(&mut self, saved: &HashMap<String, f32>) {
+        self.class_fracs = saved.clone();
+        for (&hwnd, _) in &self.win_monitor {
+            let exe = win32::get_window_exe_name(hwnd);
+            if let Some(&frac) = self.class_fracs.get(&exe) {
+                log!("  restored win_frac 0x{hwnd:X} exe=\"{exe}\" frac={frac:.2}");
+                self.win_frac.insert(hwnd, frac);
+            }
+        }
+    }
+
+    /// Look up the saved frac for `hwnd`'s class and apply it if one exists.
+    /// Called whenever a new window is first tracked.
+    fn apply_class_frac(&mut self, hwnd: u64) {
+        let exe = win32::get_window_exe_name(hwnd);
+        if let Some(&frac) = self.class_fracs.get(&exe) {
+            self.win_frac.insert(hwnd, frac);
+        }
     }
 
     // ─── Monitor focus / send ─────────────────────────────────────────────────

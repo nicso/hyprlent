@@ -66,6 +66,10 @@ pub struct Config {
     #[serde(default = "default_border_width")]
     pub border_width: i32,
 
+    /// Corner radius for the border overlay (logical pixels). 0 = square corners.
+    #[serde(default)]
+    pub border_radius: i32,
+
     #[serde(default = "default_strip_border_color")]
     pub strip_border_color: HexColor,
 
@@ -75,8 +79,21 @@ pub struct Config {
     #[serde(default = "default_strip_bg")]
     pub strip_bg_color: HexColor,
 
+    /// Alternate background colour for even-indexed strips. Defaults to strip_bg_color.
+    #[serde(default = "default_strip_bg_alt")]
+    pub strip_bg_color_alt: HexColor,
+
     #[serde(default = "default_strip_fg")]
     pub strip_fg_color: HexColor,
+
+    /// Font size for strip text (logical pixels, DPI-scaled at runtime). Default 14.
+    #[serde(default = "default_strip_font_size")]
+    pub strip_font_size: i32,
+
+    /// Left margin of strip text in reading direction (= distance from bottom of strip).
+    /// Default 4.
+    #[serde(default = "default_strip_text_margin")]
+    pub strip_text_margin: i32,
 
     /// Animation duration in milliseconds. 0 = instant snap.
     #[serde(default = "default_animation_ms")]
@@ -85,8 +102,15 @@ pub struct Config {
     /// Easing curve: "linear", "ease_in", "ease_out", "ease_in_out".
     #[serde(default = "default_animation_easing")]
     pub animation_easing: String,
+
+    /// Executable names to exclude from tiling (case-insensitive).
+    /// Use the process name without extension, e.g. "Spotify", "Discord".
+    #[serde(default)]
+    pub exclude_exes: Vec<String>,
 }
 
+fn default_strip_font_size()   -> i32    { 14 }
+fn default_strip_text_margin() -> i32    { 4 }
 fn default_animation_ms()     -> u32    { 150 }
 fn default_animation_easing() -> String { "ease_in_out".to_string() }
 fn default_tile_count()    -> usize    { 1 }
@@ -99,7 +123,8 @@ fn default_border_width()        -> i32      { 3 }
 fn default_strip_border_color()  -> HexColor { HexColor::from_rgb_str("#FFCC00").unwrap() }
 fn default_strip_border_width()  -> i32      { 1 }
 fn default_strip_bg()            -> HexColor { HexColor::from_rgb_str("#282828").unwrap() }
-fn default_strip_fg()      -> HexColor { HexColor::from_rgb_str("#C8C8C8").unwrap() }
+fn default_strip_bg_alt()        -> HexColor { HexColor::from_rgb_str("#282828").unwrap() }
+fn default_strip_fg()            -> HexColor { HexColor::from_rgb_str("#C8C8C8").unwrap() }
 
 impl Default for Config {
     fn default() -> Self {
@@ -111,19 +136,24 @@ impl Default for Config {
             strip_stack_gap:     default_strip_stack_gap(),
             border_color:        default_border_color(),
             border_width:        default_border_width(),
+            border_radius:       0,
             strip_border_color:  default_strip_border_color(),
             strip_border_width:  default_strip_border_width(),
             strip_bg_color:      default_strip_bg(),
+            strip_bg_color_alt:  default_strip_bg_alt(),
             strip_fg_color:      default_strip_fg(),
+            strip_font_size:     default_strip_font_size(),
+            strip_text_margin:   default_strip_text_margin(),
             animation_ms:        default_animation_ms(),
             animation_easing:    default_animation_easing(),
+            exclude_exes:        Vec::new(),
         }
     }
 }
 
 // ─── File schema ──────────────────────────────────────────────────────────────
 
-/// Full TOML file layout — two tables, both optional.
+/// Full TOML file layout — all tables optional.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TomlFile {
     #[serde(default)]
@@ -133,29 +163,43 @@ struct TomlFile {
     /// invalidated only if the monitor arrangement changes).
     #[serde(default)]
     pub tile_counts: HashMap<String, usize>,
+    /// Per-window-class active-fraction overrides (grow/shrink hotkeys).
+    /// Key = Win32 class name (e.g. "Chrome_WidgetWin_1").
+    /// Only non-default values are stored.
+    #[serde(default)]
+    pub win_frac: HashMap<String, f32>,
 }
 
 // ─── I/O ──────────────────────────────────────────────────────────────────────
 
 /// Load config from `path`.  Missing file → all defaults.  Parse error → log
 /// and fall back to defaults.
-pub fn load(path: &Path) -> (Config, HashMap<String, usize>) {
+pub fn load(path: &Path) -> (Config, HashMap<String, usize>, HashMap<String, f32>) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => return (Config::default(), HashMap::new()),
+        Err(_) => return (Config::default(), HashMap::new(), HashMap::new()),
     };
     match toml::from_str::<TomlFile>(&text) {
-        Ok(f)  => (f.config, f.tile_counts),
+        Ok(f)  => (f.config, f.tile_counts, f.win_frac),
         Err(e) => {
             eprintln!("[hypr] config parse error in {}: {e}", path.display());
-            (Config::default(), HashMap::new())
+            (Config::default(), HashMap::new(), HashMap::new())
         }
     }
 }
 
-/// Persist `config` + current per-monitor tile counts to `path`.
-pub fn save(path: &Path, config: &Config, tile_counts: &HashMap<String, usize>) {
-    let f = TomlFile { config: config.clone(), tile_counts: tile_counts.clone() };
+/// Persist `config` + per-monitor tile counts + per-class win_frac to `path`.
+pub fn save(
+    path: &Path,
+    config: &Config,
+    tile_counts: &HashMap<String, usize>,
+    win_frac: &HashMap<String, f32>,
+) {
+    let f = TomlFile {
+        config: config.clone(),
+        tile_counts: tile_counts.clone(),
+        win_frac: win_frac.clone(),
+    };
     match toml::to_string_pretty(&f) {
         Ok(text) => {
             if let Err(e) = std::fs::write(path, &text) {
