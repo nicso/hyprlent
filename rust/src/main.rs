@@ -41,11 +41,14 @@ fn main() {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("hyprlent.toml")))
         .unwrap_or_else(|| std::path::PathBuf::from("hyprlent.toml"));
-    let (cfg, saved_tile_counts) = config::load(&config_path);
+    let (cfg, saved_tile_counts, saved_win_frac) = config::load(&config_path);
     log!("=== Config ({}) ===", config_path.display());
     log!("  tile_count_default = {}", cfg.tile_count_default);
     for (k, v) in &saved_tile_counts {
         log!("  tile_counts[\"{k}\"] = {v}");
+    }
+    for (k, v) in &saved_win_frac {
+        log!("  win_frac[\"{k}\"] = {v:.2}");
     }
 
     // ── Snapshot existing windows ─────────────────────────────────────────────
@@ -68,6 +71,9 @@ fn main() {
         }
         log!("  [0x{:X}] mon={hmon} \"{}\"", w.hwnd, w.title);
     }
+
+    // Restore per-class win_frac from config.
+    state.apply_saved_fracs(&saved_win_frac);
 
     // Restore per-monitor tile counts from config.
     // Build "x,y" → HMONITOR mapping from the monitors we discovered.
@@ -146,6 +152,7 @@ fn main() {
     log!("  Win+Shift+[D/T]        — agrandir / rétrécir");
     log!("  Win+Ctrl+[R/I]         — swap dans le strip");
     log!("  Win+Alt+[R/I/D/T]      — focus monitor");
+    log!("  Win+Alt+Ctrl+[R/I/D/T] — envoyer fenetre sur un autre écran");
     log!("  Win+Shift+[1-4]        — nombre de tiles");
     log!("  Win+Shift+Q            — fermer");
 

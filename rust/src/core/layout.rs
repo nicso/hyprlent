@@ -9,11 +9,19 @@ pub const STRIP_STACK_GAP: i32 = 3;
 
 // ─── LayoutParams ─────────────────────────────────────────────────────────────
 
+/// Default fraction of tile area given to the active window when siblings are visible.
+pub const DEFAULT_ACTIVE_FRAC: f32 = 0.60;
+
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutParams {
     pub strip_w:         i32,
     pub strip_gap:       i32,
     pub strip_stack_gap: i32,
+    /// Fraction of the tile area allocated to the active window when other
+    /// tiles are also visible.  Adjusted by the grow/shrink hotkeys.
+    /// Range: (0, 1) — clamped to [0.25, 0.85] at use site to keep siblings
+    /// always at least partially visible.
+    pub active_frac:     f32,
 }
 
 impl Default for LayoutParams {
@@ -22,6 +30,7 @@ impl Default for LayoutParams {
             strip_w:         STRIP_W,
             strip_gap:       STRIP_GAP,
             strip_stack_gap: STRIP_STACK_GAP,
+            active_frac:     DEFAULT_ACTIVE_FRAC,
         }
     }
 }
@@ -32,6 +41,7 @@ impl LayoutParams {
             strip_w:         cfg.strip_width,
             strip_gap:       cfg.strip_gap,
             strip_stack_gap: cfg.strip_stack_gap,
+            active_frac:     DEFAULT_ACTIVE_FRAC,
         }
     }
 }
@@ -69,7 +79,16 @@ pub fn compute_layout(
             }
         }
         DisplayMode::Mosaic { tile_count } => {
-            if vertical_stack {
+            if params.active_frac >= 1.0 {
+                // 100 % / fullscreen: active fills all space, others become strips.
+                // Reuse the carousel layout — it positions non-active windows as
+                // proper strips on left/right.
+                if vertical_stack {
+                    layout_carousel_stacked(windows, active, screen, params)
+                } else {
+                    layout_carousel_horizontal(windows, active, screen, params)
+                }
+            } else if vertical_stack {
                 layout_mosaic_stacked(windows, active, screen, tile_count, params, prev_vp_start)
             } else {
                 layout_mosaic_horizontal(windows, active, screen, tile_count, params, prev_vp_start)
@@ -207,12 +226,12 @@ fn layout_mosaic_stacked(
     let tile_area_x = screen.x + left_w;
     let right_x     = tile_area_x + tile_area_w + params.strip_gap;
 
-    // Active window gets 60% of tile area when siblings are present; 100% otherwise.
     let others_count = (visible.len() as i32 - 1).max(0);
     let active_w = if others_count == 0 {
         tile_area_w
     } else {
-        (tile_area_w as f32 * 0.60_f32).round() as i32
+        let frac = params.active_frac.clamp(0.25, 0.85);
+        (tile_area_w as f32 * frac).round() as i32
     };
     let other_w = if others_count > 0 { (tile_area_w - active_w) / others_count } else { 0 };
 
@@ -276,7 +295,8 @@ fn layout_mosaic_horizontal(
     let active_w = if others_count == 0 {
         tile_area_w
     } else {
-        (tile_area_w as f32 * 0.60_f32).round() as i32
+        let frac = params.active_frac.clamp(0.25, 0.85);
+        (tile_area_w as f32 * frac).round() as i32
     };
     let other_w = if others_count > 0 { (tile_area_w - active_w) / others_count } else { 0 };
 

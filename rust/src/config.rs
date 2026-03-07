@@ -123,7 +123,7 @@ impl Default for Config {
 
 // ─── File schema ──────────────────────────────────────────────────────────────
 
-/// Full TOML file layout — two tables, both optional.
+/// Full TOML file layout — all tables optional.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TomlFile {
     #[serde(default)]
@@ -133,29 +133,43 @@ struct TomlFile {
     /// invalidated only if the monitor arrangement changes).
     #[serde(default)]
     pub tile_counts: HashMap<String, usize>,
+    /// Per-window-class active-fraction overrides (grow/shrink hotkeys).
+    /// Key = Win32 class name (e.g. "Chrome_WidgetWin_1").
+    /// Only non-default values are stored.
+    #[serde(default)]
+    pub win_frac: HashMap<String, f32>,
 }
 
 // ─── I/O ──────────────────────────────────────────────────────────────────────
 
 /// Load config from `path`.  Missing file → all defaults.  Parse error → log
 /// and fall back to defaults.
-pub fn load(path: &Path) -> (Config, HashMap<String, usize>) {
+pub fn load(path: &Path) -> (Config, HashMap<String, usize>, HashMap<String, f32>) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => return (Config::default(), HashMap::new()),
+        Err(_) => return (Config::default(), HashMap::new(), HashMap::new()),
     };
     match toml::from_str::<TomlFile>(&text) {
-        Ok(f)  => (f.config, f.tile_counts),
+        Ok(f)  => (f.config, f.tile_counts, f.win_frac),
         Err(e) => {
             eprintln!("[hypr] config parse error in {}: {e}", path.display());
-            (Config::default(), HashMap::new())
+            (Config::default(), HashMap::new(), HashMap::new())
         }
     }
 }
 
-/// Persist `config` + current per-monitor tile counts to `path`.
-pub fn save(path: &Path, config: &Config, tile_counts: &HashMap<String, usize>) {
-    let f = TomlFile { config: config.clone(), tile_counts: tile_counts.clone() };
+/// Persist `config` + per-monitor tile counts + per-class win_frac to `path`.
+pub fn save(
+    path: &Path,
+    config: &Config,
+    tile_counts: &HashMap<String, usize>,
+    win_frac: &HashMap<String, f32>,
+) {
+    let f = TomlFile {
+        config: config.clone(),
+        tile_counts: tile_counts.clone(),
+        win_frac: win_frac.clone(),
+    };
     match toml::to_string_pretty(&f) {
         Ok(text) => {
             if let Err(e) = std::fs::write(path, &text) {
