@@ -35,16 +35,6 @@ impl Default for LayoutParams {
     }
 }
 
-impl LayoutParams {
-    pub fn from_config(cfg: &crate::config::Config) -> Self {
-        Self {
-            strip_w:         cfg.strip_width,
-            strip_gap:       cfg.strip_gap,
-            strip_stack_gap: cfg.strip_stack_gap,
-            active_frac:     DEFAULT_ACTIVE_FRAC,
-        }
-    }
-}
 
 // ─── Public entry point ───────────────────────────────────────────────────────
 

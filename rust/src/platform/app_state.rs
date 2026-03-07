@@ -73,8 +73,15 @@ impl AppState {
         }
     }
 
-    fn layout_params(&self) -> crate::core::layout::LayoutParams {
-        crate::core::layout::LayoutParams::from_config(&self.config)
+    fn layout_params(&self, hmon: isize) -> crate::core::layout::LayoutParams {
+        let scale = win32::dpi_scale(hmon);
+        let cfg = &self.config;
+        crate::core::layout::LayoutParams {
+            strip_w:         (cfg.strip_width        as f32 * scale).round() as i32,
+            strip_gap:       (cfg.strip_gap          as f32 * scale).round() as i32,
+            strip_stack_gap: (cfg.strip_stack_gap    as f32 * scale).round() as i32,
+            active_frac:     crate::core::layout::DEFAULT_ACTIVE_FRAC,
+        }
     }
 
     // ─── Event handlers ───────────────────────────────────────────────────────
@@ -329,7 +336,7 @@ impl AppState {
         let mode = if tile_count <= 1 { DisplayMode::Carousel }
                    else { DisplayMode::Mosaic { tile_count } };
 
-        let (layout, active_wid, active_frac) = {
+        let (layout, active_wid, active_frac, strip_w) = {
             let carousel = match self.carousels.get(&hmon) {
                 Some(c) if !c.is_empty() => c,
                 _ => return,
@@ -340,13 +347,14 @@ impl AppState {
             let active_frac = carousel.active()
                 .and_then(|w| self.win_frac.get(&w.0).copied())
                 .unwrap_or(DEFAULT_ACTIVE_FRAC);
-            let mut params = self.layout_params();
+            let mut params = self.layout_params(hmon);
             params.active_frac = active_frac;
+            let strip_w = params.strip_w;
             let layout = compute_layout(carousel, screen, mode,
                                        self.config.strip_vertical_stack,
                                        params);
             let active_wid = carousel.active();
-            (layout, active_wid, active_frac)
+            (layout, active_wid, active_frac, strip_w)
         };
 
         // Restore any window on this monitor that was fullscreen but is no longer
@@ -364,11 +372,19 @@ impl AppState {
             }
         }
 
+        // Update DPI-scaled rendering values (border width, font) for this monitor.
+        {
+            let scale = win32::dpi_scale(hmon);
+            let border_w  = (self.config.border_width as f32 * scale).round() as i32;
+            let font_h    = (14.0_f32 * scale).round() as i32;
+            win32::set_scaled_sizes(border_w, font_h);
+        }
+
         // Collect tile snaps for atomic commit via DeferWindowPos.
         let mut snap_batch: Vec<(u64, Rect)> = Vec::new();
         let mut bx = 0usize;
         for (wid, rect) in &layout {
-            let is_tile = rect.width > self.config.strip_width;
+            let is_tile = rect.width > strip_w;
             if is_tile {
                 // Fullscreen: active window with FRAC_FULLSCREEN — cover the entire
                 // monitor (including taskbar) and skip normal tile/animation logic.

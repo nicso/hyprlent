@@ -34,6 +34,8 @@ static DISP_STRIP_BORDER_COLOR: AtomicU32 = AtomicU32::new(0x00FFCC00);
 static DISP_STRIP_BORDER_W:     AtomicI32 = AtomicI32::new(1);
 static DISP_STRIP_BG:           AtomicU32 = AtomicU32::new(0x00282828);
 static DISP_STRIP_FG:           AtomicU32 = AtomicU32::new(0x00C8C8C8);
+/// DPI-scaled font height for strip text (updated per-monitor by set_scaled_sizes).
+static DISP_STRIP_FONT_H:       AtomicI32 = AtomicI32::new(14);
 
 /// Apply display-related config fields to the atomic globals.
 /// Call once at startup and again on hot-reload.
@@ -44,6 +46,15 @@ pub fn apply_display_config(cfg: &crate::config::Config) {
     DISP_STRIP_BORDER_W    .store(cfg.strip_border_width,          Ordering::Relaxed);
     DISP_STRIP_BG          .store(cfg.strip_bg_color.as_bgr(),     Ordering::Relaxed);
     DISP_STRIP_FG          .store(cfg.strip_fg_color.as_bgr(),     Ordering::Relaxed);
+}
+
+/// Update DPI-scaled rendering values for the current monitor layout.
+/// Called from apply_layout before strip/border rendering.
+/// - `border_w`  — physical-pixel border width for this monitor's DPI
+/// - `font_h`    — physical-pixel strip font height for this monitor's DPI
+pub fn set_scaled_sizes(border_w: i32, font_h: i32) {
+    DISP_BORDER_W     .store(border_w, Ordering::Relaxed);
+    DISP_STRIP_FONT_H .store(font_h,   Ordering::Relaxed);
 }
 
 // ─── Border overlay window ────────────────────────────────────────────────────
@@ -262,7 +273,7 @@ unsafe extern "system" fn strip_wnd_proc(
                 SetGraphicsMode(hdc, GRAPHICS_MODE(2)); // GM_ADVANCED
 
                 let mut lf = LOGFONTW::default();
-                lf.lfHeight       = -14;
+                lf.lfHeight       = -(DISP_STRIP_FONT_H.load(Ordering::Relaxed));
                 lf.lfWeight       = 400; // FW_NORMAL
                 lf.lfEscapement   = 900; // tenths of a degree → 90° CCW
                 lf.lfOrientation  = 900;

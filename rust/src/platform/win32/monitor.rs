@@ -3,11 +3,40 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow,
 };
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 use crate::core::model::Rect;
 
 fn to_hwnd(raw: u64) -> HWND { HWND(raw as usize as *mut _) }
+
+// ─── DPI awareness ────────────────────────────────────────────────────────────
+
+/// Enable Per-Monitor DPI Aware v2 for this process.
+/// Must be called before any window or monitor API.
+pub fn set_process_dpi_aware() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Returns the effective DPI for `hmon` (96 = 100 %, 144 = 150 %, …).
+pub fn get_monitor_dpi(hmon: isize) -> u32 {
+    let mut x: u32 = 96;
+    let mut y: u32 = 96;
+    unsafe {
+        let _ = GetDpiForMonitor(HMONITOR(hmon as *mut _), MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    x
+}
+
+/// Returns the DPI scale factor for `hmon` (1.0 = 100 %, 1.5 = 150 %, …).
+pub fn dpi_scale(hmon: isize) -> f32 {
+    get_monitor_dpi(hmon) as f32 / 96.0
+}
 
 // ─── Monitor ──────────────────────────────────────────────────────────────────
 

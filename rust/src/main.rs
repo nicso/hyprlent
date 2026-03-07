@@ -17,6 +17,11 @@ macro_rules! log {
 }
 
 fn main() {
+    // ── DPI awareness ─────────────────────────────────────────────────────────
+    // Must be called before any monitor/window API.  Enables Per-Monitor v2 so
+    // all coordinates are physical pixels and each monitor has its own DPI.
+    win32::set_process_dpi_aware();
+
     // ── Logging ───────────────────────────────────────────────────────────────
     // Write to hyprlent.log next to the exe; File::create truncates at startup.
     let log_path = std::env::current_exe()
