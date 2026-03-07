@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::core::animation::{AnimationEngine, Easing};
 use crate::core::carousel::Carousel;
 use crate::core::focus::{FocusMachine, OnForegroundDecision, TickHealResult};
-use crate::core::layout::compute_layout;
+use crate::core::layout::{compute_layout, compute_viewport_start};
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
 use super::win32;
 
@@ -37,6 +37,8 @@ pub struct AppState {
     pub config_path:   PathBuf,
     /// In-flight window animations (tiles only).
     pub animation:     AnimationEngine,
+    /// Mosaic viewport start per monitor — persisted across layouts for minimal shift.
+    pub vp_starts:     HashMap<isize, usize>,
 }
 
 impl AppState {
@@ -58,6 +60,7 @@ impl AppState {
             config,
             config_path,
             animation,
+            vp_starts: HashMap::new(),
         }
     }
 
@@ -312,9 +315,18 @@ impl AppState {
             log!("apply_layout mon={hmon} screen=({},{} {}x{}) active={} n={} {:?}",
                  screen.x, screen.y, screen.width, screen.height,
                  carousel.active_index(), carousel.len(), mode);
+            let prev_vp = self.vp_starts.get(&hmon).copied().unwrap_or(0);
             let layout = compute_layout(carousel, screen, mode,
                                        self.config.strip_vertical_stack,
-                                       self.layout_params());
+                                       self.layout_params(),
+                                       prev_vp);
+            // Persist the new viewport start for next layout call (minimal-shift logic).
+            if let DisplayMode::Mosaic { tile_count } = mode {
+                let n = carousel.len();
+                let tc = tile_count.min(n).max(1);
+                let new_vp = compute_viewport_start(carousel.active_index(), tc, n, prev_vp);
+                self.vp_starts.insert(hmon, new_vp);
+            }
             let active_wid = carousel.active();
             (layout, active_wid)
         };
