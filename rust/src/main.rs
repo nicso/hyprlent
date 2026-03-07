@@ -66,11 +66,15 @@ fn main() {
     // Use append (not insert_after_active) to preserve Z-order from EnumWindows
     log!("=== Initialisation ({} fenêtres) ===", existing.len());
     for w in &existing {
+        if state.is_excluded(w.hwnd) {
+            let exe = win32::get_window_exe_name(w.hwnd);
+            log!("  [0x{:X}] SKIP exe=\"{exe}\" (excluded) \"{}\"", w.hwnd, w.title);
+            continue;
+        }
         let hmon = win32::get_monitor_for_window(w.hwnd);
         let c: &mut Carousel = state.carousels.entry(hmon).or_insert_with(Carousel::new);
         c.append(WindowId(w.hwnd));
         state.win_monitor.insert(w.hwnd, hmon);
-        // Save original rect so we can restore it on exit
         if let Some(r) = win32::get_window_rect(w.hwnd) {
             state.original_rects.insert(w.hwnd, r);
         }

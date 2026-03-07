@@ -76,6 +76,15 @@ impl AppState {
         }
     }
 
+    /// Returns true if `hwnd`'s executable is in the user's exclusion list.
+    pub fn is_excluded(&self, hwnd: u64) -> bool {
+        if self.config.exclude_exes.is_empty() { return false; }
+        let exe = win32::get_window_exe_name(hwnd);
+        if exe.is_empty() { return false; }
+        self.config.exclude_exes.iter()
+            .any(|e| e.eq_ignore_ascii_case(&exe))
+    }
+
     fn layout_params(&self, hmon: isize) -> crate::core::layout::LayoutParams {
         let scale = win32::dpi_scale(hmon);
         let cfg = &self.config;
@@ -140,6 +149,11 @@ impl AppState {
             // ── New window ──────────────────────────────────────────────────
             let class = win32::get_window_class_raw(hwnd);
             let title = win32::get_window_title_raw(hwnd);
+            if self.is_excluded(hwnd) {
+                let exe = win32::get_window_exe_name(hwnd);
+                log!("on_foreground SKIP 0x{hwnd:X} exe=\"{exe}\" (excluded)");
+                return;
+            }
             log!("on_foreground NEW  0x{hwnd:X} mon={hmon} class=\"{class}\" \"{title}\"");
             if let Some(r) = win32::get_window_rect(hwnd) {
                 self.original_rects.entry(hwnd).or_insert(r);

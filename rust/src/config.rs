@@ -85,6 +85,11 @@ pub struct Config {
     /// Easing curve: "linear", "ease_in", "ease_out", "ease_in_out".
     #[serde(default = "default_animation_easing")]
     pub animation_easing: String,
+
+    /// Executable names to exclude from tiling (case-insensitive).
+    /// Use the process name without extension, e.g. "Spotify", "Discord".
+    #[serde(default)]
+    pub exclude_exes: Vec<String>,
 }
 
 fn default_animation_ms()     -> u32    { 150 }
@@ -117,6 +122,7 @@ impl Default for Config {
             strip_fg_color:      default_strip_fg(),
             animation_ms:        default_animation_ms(),
             animation_easing:    default_animation_easing(),
+            exclude_exes:        Vec::new(),
         }
     }
 }
