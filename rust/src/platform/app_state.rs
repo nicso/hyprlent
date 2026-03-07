@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::core::animation::{AnimationEngine, Easing};
 use crate::core::carousel::Carousel;
 use crate::core::focus::{FocusMachine, OnForegroundDecision, TickHealResult};
-use crate::core::layout::{compute_layout, DEFAULT_ACTIVE_FRAC};
+use crate::core::layout::{compute_layout, compute_viewport_start, DEFAULT_ACTIVE_FRAC};
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
 use super::win32;
 
@@ -48,6 +48,8 @@ pub struct AppState {
     pub config_path:   PathBuf,
     /// In-flight window animations (tiles only).
     pub animation:     AnimationEngine,
+    /// Mosaic viewport start per monitor — persisted across layouts for minimal-shift.
+    pub vp_starts:     HashMap<isize, usize>,
 }
 
 impl AppState {
@@ -70,6 +72,7 @@ impl AppState {
             config,
             config_path,
             animation,
+            vp_starts: HashMap::new(),
         }
     }
 
@@ -350,9 +353,19 @@ impl AppState {
             let mut params = self.layout_params(hmon);
             params.active_frac = active_frac;
             let strip_w = params.strip_w;
+            let prev_vp = self.vp_starts.get(&hmon).copied().unwrap_or(0);
             let layout = compute_layout(carousel, screen, mode,
                                        self.config.strip_vertical_stack,
-                                       params);
+                                       params,
+                                       prev_vp);
+            // Persist updated viewport start for next layout call.
+            if let DisplayMode::Mosaic { tile_count } = mode {
+                let n  = carousel.len();
+                let tc = tile_count.min(n).max(1);
+                self.vp_starts.insert(hmon, compute_viewport_start(
+                    carousel.active_index(), tc, n, prev_vp,
+                ));
+            }
             let active_wid = carousel.active();
             (layout, active_wid, active_frac, strip_w)
         };
