@@ -5,6 +5,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::System::Console::GetConsoleWindow;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, IsZoomed,
@@ -215,6 +216,51 @@ pub fn get_window_rect(raw: u64) -> Option<Rect> {
                         width: r.right - r.left, height: r.bottom - r.top })
         } else {
             None
+        }
+    }
+}
+
+/// Apply multiple window positions atomically using DeferWindowPos.
+///
+/// All moves are committed in a single EndDeferWindowPos call — Windows
+/// redraws everything at once, eliminating the frame-by-frame flicker that
+/// occurs when positions are applied one by one in a loop.
+///
+/// Falls back silently to individual `set_window_pos` calls if the deferred
+/// handle cannot be allocated (system resource exhaustion).
+pub fn apply_window_positions(positions: &[(u64, Rect)]) {
+    if positions.is_empty() { return; }
+    unsafe {
+        // Unmaximize any maximized windows before the batch (same as set_window_pos).
+        for &(raw, _) in positions {
+            let h = to_hwnd(raw);
+            if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+        }
+
+        let mut hdwp = match BeginDeferWindowPos(positions.len() as i32) {
+            Ok(h)  => h,
+            Err(_) => {
+                // Fallback: apply one by one.
+                for &(raw, rect) in positions { set_window_pos(raw, rect); }
+                return;
+            }
+        };
+
+        for &(raw, rect) in positions {
+            match DeferWindowPos(
+                hdwp, to_hwnd(raw), None,
+                rect.x, rect.y, rect.width, rect.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) {
+                Ok(h)  => hdwp = h,
+                Err(_) => {
+                    tracing::warn!("DeferWindowPos failed for 0x{raw:X}");
+                }
+            }
+        }
+
+        if let Err(e) = EndDeferWindowPos(hdwp) {
+            tracing::warn!("EndDeferWindowPos failed: {e:?}");
         }
     }
 }

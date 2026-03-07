@@ -319,6 +319,8 @@ impl AppState {
             (layout, active_wid)
         };
 
+        // Collect tile snaps for atomic commit via DeferWindowPos.
+        let mut snap_batch: Vec<(u64, Rect)> = Vec::new();
         let mut bx = 0usize;
         for (wid, rect) in &layout {
             let is_tile = rect.width > self.config.strip_width;
@@ -331,14 +333,12 @@ impl AppState {
                 let from = self.animation.current_rect(wid.0)
                     .or_else(|| win32::get_window_rect(wid.0))
                     .unwrap_or(*rect);
-                // Never animate from a parked/off-screen position (x or y < -1000):
-                // that would slide the window in from -32000 which looks terrible.
+                // Never animate from a parked/off-screen position (x or y < -1000).
                 let from = if from.x < -1000 || from.y < -1000 { *rect } else { from };
                 self.animation.set_target(wid.0, from, *rect);
-                // Snap immediately when animation is disabled (duration=0)
-                // or when there is no position change.
+                // Queue for batch snap when animation is disabled or target unchanged.
                 if !self.animation.is_animating(wid.0) {
-                    win32::set_window_pos(wid.0, *rect);
+                    snap_batch.push((wid.0, *rect));
                 }
             } else {
                 // Strip: clear any animation, park the real window off-screen.
@@ -362,6 +362,8 @@ impl AppState {
                 bx += 1;
             }
         }
+        // Commit all snapped tile positions atomically — no per-window flicker.
+        win32::apply_window_positions(&snap_batch);
 
         // Hide unused strips from this monitor's pool.
         if let Some(pool) = self.strips.get(&hmon) {
@@ -404,10 +406,9 @@ impl AppState {
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
 
-        // Apply interpolated positions for all in-flight animations.
-        for (id, rect) in self.animation.tick() {
-            win32::set_window_pos(id, rect);
-        }
+        // Apply interpolated positions atomically — one DeferWindowPos batch per tick.
+        let animated = self.animation.tick();
+        win32::apply_window_positions(&animated);
 
         // Keep border in sync with the active window's animated position.
         // Without this the border snaps to the target while the window is still
