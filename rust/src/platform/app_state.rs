@@ -30,7 +30,7 @@ pub struct AppState {
     pub win_frac:      HashMap<u64, f32>,
     /// Per-class canonical frac — loaded from config, updated by grow/shrink,
     /// applied to every new window when it is first tracked.
-    pub class_fracs:   HashMap<String, f32>,
+    pub exe_fracs:     HashMap<String, f32>,
     pub tile_counts:   HashMap<isize, usize>,
     /// HWND of our own console — never tracked.
     pub console_hwnd:  Option<u64>,
@@ -66,7 +66,7 @@ impl AppState {
             carousels:      HashMap::new(),
             win_monitor:    HashMap::new(),
             win_frac:       HashMap::new(),
-            class_fracs:    HashMap::new(),
+            exe_fracs:    HashMap::new(),
             tile_counts:    HashMap::new(),
             console_hwnd,
             focus:          FocusMachine::new(),
@@ -304,7 +304,7 @@ impl AppState {
         log!("grow 0x{hwnd:X} {frac:.2} → {next:.2}");
         self.win_frac.insert(hwnd, next);
         let exe = win32::get_window_exe_name(hwnd);
-        if !exe.is_empty() { self.class_fracs.insert(exe, next); }
+        if !exe.is_empty() { self.exe_fracs.insert(exe, next); }
         self.apply_layout(hmon);
         self.save_config();
     }
@@ -321,7 +321,7 @@ impl AppState {
                 }
                 self.win_frac.insert(hwnd, f);
                 let exe = win32::get_window_exe_name(hwnd);
-                if !exe.is_empty() { self.class_fracs.insert(exe, f); }
+                if !exe.is_empty() { self.exe_fracs.insert(exe, f); }
                 self.apply_layout(hmon);
                 self.save_config();
             }
@@ -653,24 +653,24 @@ impl AppState {
                 tc_by_key.insert(format!("{},{}", r.x, r.y), count);
             }
         }
-        // class_fracs is the canonical source — filter out default values to keep
+        // exe_fracs is the canonical source — filter out default values to keep
         // the TOML clean, but keep all non-default fracs including fullscreen.
-        let frac_by_class: HashMap<String, f32> = self.class_fracs.iter()
+        let frac_by_exe: HashMap<String, f32> = self.exe_fracs.iter()
             .filter(|(_, frac)| (**frac - DEFAULT_ACTIVE_FRAC).abs() > 0.01)
             .map(|(k, &v)| (k.clone(), v))
             .collect();
-        crate::config::save(&self.config_path, &self.config, &tc_by_key, &frac_by_class);
+        crate::config::save(&self.config_path, &self.config, &tc_by_key, &frac_by_exe);
         log!("config saved → {}", self.config_path.display());
     }
 
     /// Load previously-saved per-class fracs and apply them to all currently
-    /// tracked windows.  Also seeds `class_fracs` so new windows that open
+    /// tracked windows.  Also seeds `exe_fracs` so new windows that open
     /// later automatically receive the right frac.
     pub fn apply_saved_fracs(&mut self, saved: &HashMap<String, f32>) {
-        self.class_fracs = saved.clone();
+        self.exe_fracs = saved.clone();
         for (&hwnd, _) in &self.win_monitor {
             let exe = win32::get_window_exe_name(hwnd);
-            if let Some(&frac) = self.class_fracs.get(&exe) {
+            if let Some(&frac) = self.exe_fracs.get(&exe) {
                 log!("  restored win_frac 0x{hwnd:X} exe=\"{exe}\" frac={frac:.2}");
                 self.win_frac.insert(hwnd, frac);
             }
@@ -681,7 +681,7 @@ impl AppState {
     /// Called whenever a new window is first tracked.
     fn apply_class_frac(&mut self, hwnd: u64) {
         let exe = win32::get_window_exe_name(hwnd);
-        if let Some(&frac) = self.class_fracs.get(&exe) {
+        if let Some(&frac) = self.exe_fracs.get(&exe) {
             self.win_frac.insert(hwnd, frac);
         }
     }
