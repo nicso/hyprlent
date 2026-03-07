@@ -62,7 +62,6 @@ pub fn compute_layout(
     mode: DisplayMode,
     vertical_stack: bool,
     params: LayoutParams,
-    prev_vp_start: usize,
 ) -> Vec<(WindowId, Rect)> {
     let n = carousel.len();
     if n == 0 { return Vec::new(); }
@@ -89,9 +88,9 @@ pub fn compute_layout(
                     layout_carousel_horizontal(windows, active, screen, params)
                 }
             } else if vertical_stack {
-                layout_mosaic_stacked(windows, active, screen, tile_count, params, prev_vp_start)
+                layout_mosaic_stacked(windows, active, screen, tile_count, params)
             } else {
-                layout_mosaic_horizontal(windows, active, screen, tile_count, params, prev_vp_start)
+                layout_mosaic_horizontal(windows, active, screen, tile_count, params)
             }
         }
     }
@@ -201,44 +200,51 @@ fn layout_carousel_horizontal(
 // ─── Mosaic layout ────────────────────────────────────────────────────────────
 
 /// One column per side, strips stacked vertically within it.
+///
+/// The viewport is **circular**: the active window is always at the leftmost
+/// tile position. When `active + tc > n` the viewport wraps around — e.g.
+/// active=3, n=4, tc=2 → tiles=[3,0], right strips=[1,2], no left strips.
 fn layout_mosaic_stacked(
     windows: &[WindowId],
     active: usize,
     screen: Rect,
     tile_count: usize,
     params: LayoutParams,
-    prev_vp_start: usize,
 ) -> Vec<(WindowId, Rect)> {
-    let n = windows.len();
-    let tile_count = tile_count.min(n).max(1);
+    let n   = windows.len();
+    let tc  = tile_count.min(n).max(1);
 
-    // Viewport: which window indices are visible in the tile area?
-    let vp_start = compute_viewport_start(active, tile_count, n, prev_vp_start);
-    let vp_end   = (vp_start + tile_count).min(n);
-    let visible: Vec<usize> = (vp_start..vp_end).collect();
+    // Does the tile viewport wrap around the end of the array?
+    let wraps    = active + tc > n;
+    let wrap_end = if wraps { (active + tc) % n } else { active + tc };
 
-    let left_strips  = vp_start;
-    let right_strips = n - vp_end;
+    // Tile indices in left-to-right screen order (active first, then circular).
+    let vp: Vec<usize> = (0..tc).map(|i| (active + i) % n).collect();
 
-    let left_w  = col_w(left_strips,  params);
-    let right_w = col_w(right_strips, params);
+    // Left strips: only in non-wrap case (windows before active).
+    // Wrap case: all non-viewport windows become right strips.
+    let left_count  = if wraps { 0 } else { active };
+    let right_count = if wraps { active - wrap_end } else { n - active - tc };
+
+    let left_w      = col_w(left_count,  params);
+    let right_w     = col_w(right_count, params);
     let tile_area_w = screen.width - left_w - right_w;
     let tile_area_x = screen.x + left_w;
     let right_x     = tile_area_x + tile_area_w + params.strip_gap;
 
-    let others_count = (visible.len() as i32 - 1).max(0);
-    let active_w = if others_count == 0 {
+    let others  = (tc as i32 - 1).max(0);
+    let active_w = if others == 0 {
         tile_area_w
     } else {
         let frac = params.active_frac.clamp(0.25, 0.85);
         (tile_area_w as f32 * frac).round() as i32
     };
-    let other_w = if others_count > 0 { (tile_area_w - active_w) / others_count } else { 0 };
+    let other_w = if others > 0 { (tile_area_w - active_w) / others } else { 0 };
 
-    // Build tile rects
+    // Build tile rects.
     let mut x_cursor = tile_area_x;
-    let mut tile_rects: Vec<(usize, Rect)> = Vec::with_capacity(visible.len());
-    for &vi in &visible {
+    let mut tile_rects: Vec<(usize, Rect)> = Vec::with_capacity(tc);
+    for &vi in &vp {
         let w = if vi == active { active_w } else { other_w };
         tile_rects.push((vi, Rect::new(x_cursor, screen.y, w, screen.height)));
         x_cursor += w;
@@ -251,12 +257,14 @@ fn layout_mosaic_stacked(
     for (i, &wid) in windows.iter().enumerate() {
         let rect = if let Some(&(_, r)) = tile_rects.iter().find(|&&(vi, _)| vi == i) {
             r
-        } else if i < vp_start {
-            let r = strip_slot(screen, left_strips, left_slot, screen.x, params);
+        } else if !wraps && i < active {
+            let r = strip_slot(screen, left_count, left_slot, screen.x, params);
             left_slot += 1;
             r
         } else {
-            let r = strip_slot(screen, right_strips, right_slot, right_x, params);
+            // Wrap case: right strips are [wrap_end..active) in iteration order.
+            // Non-wrap case: right strips are [active+tc..n).
+            let r = strip_slot(screen, right_count, right_slot, right_x, params);
             right_slot += 1;
             r
         };
@@ -267,58 +275,64 @@ fn layout_mosaic_stacked(
 }
 
 /// One column per strip, placed horizontally — classic behaviour.
+///
+/// Uses the same circular viewport as `layout_mosaic_stacked`.
 fn layout_mosaic_horizontal(
     windows: &[WindowId],
     active: usize,
     screen: Rect,
     tile_count: usize,
     params: LayoutParams,
-    prev_vp_start: usize,
 ) -> Vec<(WindowId, Rect)> {
-    let n = windows.len();
-    let tile_count = tile_count.min(n).max(1);
+    let n  = windows.len();
+    let tc = tile_count.min(n).max(1);
 
-    let vp_start = compute_viewport_start(active, tile_count, n, prev_vp_start);
-    let vp_end   = (vp_start + tile_count).min(n);
-    let visible: Vec<usize> = (vp_start..vp_end).collect();
+    let wraps    = active + tc > n;
+    let wrap_end = if wraps { (active + tc) % n } else { active + tc };
 
-    let left_strips  = vp_start;
-    let right_strips = n - vp_end;
+    let vp: Vec<usize> = (0..tc).map(|i| (active + i) % n).collect();
+
+    let left_count  = if wraps { 0 } else { active };
+    let right_count = if wraps { active - wrap_end } else { n - active - tc };
     let step = params.strip_w + params.strip_gap;
 
-    let left_w      = left_strips  as i32 * step;
-    let right_w     = right_strips as i32 * step;
+    let left_w      = left_count  as i32 * step;
+    let right_w     = right_count as i32 * step;
     let tile_area_w = screen.width - left_w - right_w;
     let tile_area_x = screen.x + left_w;
 
-    let others_count = (visible.len() as i32 - 1).max(0);
-    let active_w = if others_count == 0 {
+    let others  = (tc as i32 - 1).max(0);
+    let active_w = if others == 0 {
         tile_area_w
     } else {
         let frac = params.active_frac.clamp(0.25, 0.85);
         (tile_area_w as f32 * frac).round() as i32
     };
-    let other_w = if others_count > 0 { (tile_area_w - active_w) / others_count } else { 0 };
+    let other_w = if others > 0 { (tile_area_w - active_w) / others } else { 0 };
 
     let mut x_cursor = tile_area_x;
-    let mut tile_rects: Vec<(usize, Rect)> = Vec::with_capacity(visible.len());
-    for &vi in &visible {
+    let mut tile_rects: Vec<(usize, Rect)> = Vec::with_capacity(tc);
+    for &vi in &vp {
         let w = if vi == active { active_w } else { other_w };
         tile_rects.push((vi, Rect::new(x_cursor, screen.y, w, screen.height)));
         x_cursor += w;
     }
 
-    let mut result = Vec::with_capacity(n);
+    let mut result     = Vec::with_capacity(n);
+    let mut right_slot = 0i32;
+
     for (i, &wid) in windows.iter().enumerate() {
         let rect = if let Some(&(_, r)) = tile_rects.iter().find(|&&(vi, _)| vi == i) {
             r
-        } else if i < vp_start {
-            let slot = (vp_start - 1 - i) as i32;
+        } else if !wraps && i < active {
+            // Left strip: closest to tile area = index active-1 (slot 0).
+            let slot = (active - 1 - i) as i32;
             let bx   = tile_area_x - (slot + 1) * step;
-            Rect::new(screen.x + bx.max(0) - screen.x, screen.y, params.strip_w, screen.height)
+            Rect::new(bx, screen.y, params.strip_w, screen.height)
         } else {
-            let slot = (i - vp_end) as i32;
-            let bx   = tile_area_x + tile_area_w + slot * step;
+            // Right strip — slot 0 is adjacent to the tile area.
+            let bx = tile_area_x + tile_area_w + right_slot * step;
+            right_slot += 1;
             Rect::new(bx, screen.y, params.strip_w, screen.height)
         };
         result.push((wid, rect));
@@ -326,27 +340,6 @@ fn layout_mosaic_horizontal(
     result
 }
 
-/// Compute the new viewport start using minimal-shift logic.
-///
-/// The viewport only moves when necessary to keep the active window visible:
-/// - Active slid left of the viewport  → scroll left  (active at left edge)
-/// - Active slid right of the viewport → scroll right (active at right edge)
-/// - Active is still visible           → no change
-///
-/// `prev` is the viewport start from the previous layout call.
-/// Pass 0 on first call / after a reset.
-pub fn compute_viewport_start(active: usize, tile_count: usize, n: usize, prev: usize) -> usize {
-    if tile_count >= n { return 0; }
-    let max_start    = n - tile_count;
-    let clamped_prev = prev.min(max_start); // guard against stale values when n shrinks
-    if active < clamped_prev {
-        active                    // scroll left: active at left edge
-    } else if active >= clamped_prev + tile_count {
-        active + 1 - tile_count  // scroll right: active at right edge
-    } else {
-        clamped_prev              // still visible: no shift
-    }
-}
 
 // ─── tests ────────────────────────────────────────────────────────────────────
 
@@ -444,7 +437,7 @@ mod tests {
     #[test]
     fn single_window_fills_screen() {
         for scr in [HD, FHD, QHD, UHD, ULTRAWIDE, MON2, TASKBAR_TOP] {
-            let layout = compute_layout(&carousel(1, 0), scr, DisplayMode::Carousel, true, LayoutParams::default(), 0);
+            let layout = compute_layout(&carousel(1, 0), scr, DisplayMode::Carousel, true, LayoutParams::default());
             assert_eq!(layout.len(), 1);
             assert_eq!(layout[0].1, scr, "screen {:?}", scr);
         }
@@ -456,7 +449,7 @@ mod tests {
     fn two_windows_both_active_positions() {
         for scr in [HD, FHD, QHD, MON2] {
             for active in 0..2 {
-                assert_carousel(&compute_layout(&carousel(2, active), scr, DisplayMode::Carousel, true, LayoutParams::default(), 0), scr, active);
+                assert_carousel(&compute_layout(&carousel(2, active), scr, DisplayMode::Carousel, true, LayoutParams::default()), scr, active);
             }
         }
     }
@@ -465,7 +458,7 @@ mod tests {
     fn three_windows_all_positions_all_resolutions() {
         for scr in [HD, FHD, QHD, UHD, ULTRAWIDE, MON2, TASKBAR_TOP] {
             for active in 0..3 {
-                assert_carousel(&compute_layout(&carousel(3, active), scr, DisplayMode::Carousel, true, LayoutParams::default(), 0), scr, active);
+                assert_carousel(&compute_layout(&carousel(3, active), scr, DisplayMode::Carousel, true, LayoutParams::default()), scr, active);
             }
         }
     }
@@ -473,14 +466,14 @@ mod tests {
     #[test]
     fn five_windows_all_positions() {
         for active in 0..5 {
-            assert_carousel(&compute_layout(&carousel(5, active), FHD, DisplayMode::Carousel, true, LayoutParams::default(), 0), FHD, active);
+            assert_carousel(&compute_layout(&carousel(5, active), FHD, DisplayMode::Carousel, true, LayoutParams::default()), FHD, active);
         }
     }
 
     #[test]
     fn eight_windows_all_positions() {
         for active in 0..8 {
-            assert_carousel(&compute_layout(&carousel(8, active), FHD, DisplayMode::Carousel, true, LayoutParams::default(), 0), FHD, active);
+            assert_carousel(&compute_layout(&carousel(8, active), FHD, DisplayMode::Carousel, true, LayoutParams::default()), FHD, active);
         }
     }
 
@@ -490,7 +483,7 @@ mod tests {
             for n in 2..=8 {
                 for active in 0..n {
                     let c = carousel(n, active);
-                    let layout = compute_layout(&c, scr, DisplayMode::Carousel, true, LayoutParams::default(), 0);
+                    let layout = compute_layout(&c, scr, DisplayMode::Carousel, true, LayoutParams::default());
                     assert_eq!(layout.len(), n);
                     assert_carousel(&layout, scr, active);
                 }
@@ -504,7 +497,7 @@ mod tests {
     fn second_monitor_all_rects_within_monitor() {
         for n in 1..=5 {
             for active in 0..n {
-                let layout = compute_layout(&carousel(n, active), MON2, DisplayMode::Carousel, true, LayoutParams::default(), 0);
+                let layout = compute_layout(&carousel(n, active), MON2, DisplayMode::Carousel, true, LayoutParams::default());
                 for (_, r) in &layout {
                     assert!(r.x >= MON2.x,
                         "n={n} active={active} x={} < {}", r.x, MON2.x);
@@ -520,7 +513,7 @@ mod tests {
     #[test]
     fn left_bandeaux_are_left_of_active() {
         // 5 windows, active=4 → all 4 left strips share the left column
-        let layout = compute_layout(&carousel(5, 4), FHD, DisplayMode::Carousel, true, LayoutParams::default(), 0);
+        let layout = compute_layout(&carousel(5, 4), FHD, DisplayMode::Carousel, true, LayoutParams::default());
         let active_x = layout[4].1.x;
         for i in 0..4 {
             assert!(layout[i].1.x < active_x,
@@ -531,7 +524,7 @@ mod tests {
     #[test]
     fn right_bandeaux_are_right_of_active() {
         // 5 windows, active=0 → all 4 right strips share the right column
-        let layout = compute_layout(&carousel(5, 0), FHD, DisplayMode::Carousel, true, LayoutParams::default(), 0);
+        let layout = compute_layout(&carousel(5, 0), FHD, DisplayMode::Carousel, true, LayoutParams::default());
         let active_right = layout[0].1.x + layout[0].1.width;
         for i in 1..5 {
             assert!(layout[i].1.x >= active_right,
@@ -543,7 +536,7 @@ mod tests {
     fn left_bandeaux_stacked_top_to_bottom() {
         // active=4, strips 0..3 are stacked vertically in the left column.
         // Their y values should be non-decreasing.
-        let layout = compute_layout(&carousel(5, 4), FHD, DisplayMode::Carousel, true, LayoutParams::default(), 0);
+        let layout = compute_layout(&carousel(5, 4), FHD, DisplayMode::Carousel, true, LayoutParams::default());
         let ys: Vec<i32> = (0..4).map(|i| layout[i].1.y).collect();
         for i in 1..4 {
             assert!(ys[i] >= ys[i-1],
@@ -553,7 +546,7 @@ mod tests {
 
     #[test]
     fn right_bandeaux_stacked_top_to_bottom() {
-        let layout = compute_layout(&carousel(5, 0), FHD, DisplayMode::Carousel, true, LayoutParams::default(), 0);
+        let layout = compute_layout(&carousel(5, 0), FHD, DisplayMode::Carousel, true, LayoutParams::default());
         let ys: Vec<i32> = (1..5).map(|i| layout[i].1.y).collect();
         for i in 1..4 {
             assert!(ys[i] >= ys[i-1],
@@ -567,14 +560,14 @@ mod tests {
         // whether there are any strips on each side, not how many.
         let scr = FHD;
         // active=0: only right strips
-        let w1 = compute_layout(&carousel(2, 0), scr, DisplayMode::Carousel, true, LayoutParams::default(), 0)[0].1.width;
-        let w2 = compute_layout(&carousel(5, 0), scr, DisplayMode::Carousel, true, LayoutParams::default(), 0)[0].1.width;
+        let w1 = compute_layout(&carousel(2, 0), scr, DisplayMode::Carousel, true, LayoutParams::default())[0].1.width;
+        let w2 = compute_layout(&carousel(5, 0), scr, DisplayMode::Carousel, true, LayoutParams::default())[0].1.width;
         assert_eq!(w1, w2,
             "active width should be the same with 1 vs 4 right strips");
 
         // active=middle: both sides
-        let w3 = compute_layout(&carousel(3, 1), scr, DisplayMode::Carousel, true, LayoutParams::default(), 0)[1].1.width;
-        let w4 = compute_layout(&carousel(7, 3), scr, DisplayMode::Carousel, true, LayoutParams::default(), 0)[3].1.width;
+        let w3 = compute_layout(&carousel(3, 1), scr, DisplayMode::Carousel, true, LayoutParams::default())[1].1.width;
+        let w4 = compute_layout(&carousel(7, 3), scr, DisplayMode::Carousel, true, LayoutParams::default())[3].1.width;
         assert_eq!(w3, w4,
             "active width should be the same when both sides have strips");
     }
@@ -585,7 +578,7 @@ mod tests {
     fn mosaic_all_rects_positive_size() {
         for n in 1..=6 {
             for tc in 1..=n {
-                let layout = compute_layout(&carousel(n, 0), FHD, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default(), 0);
+                let layout = compute_layout(&carousel(n, 0), FHD, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default());
                 for (_, r) in &layout {
                     assert!(r.width > 0);
                     assert!(r.height > 0);
@@ -600,7 +593,7 @@ mod tests {
             for active in 0..n {
                 for tc in 1..=n {
                     let c = carousel(n, active);
-                    let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default(), 0);
+                    let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default());
                     let aw = layout[active].1.width;
                     assert!(aw > STRIP_W,
                         "n={n} active={active} tc={tc}: active_w={aw} ≤ STRIP_W");
@@ -614,7 +607,7 @@ mod tests {
         for n in 3..=6 {
             for active in 0..n {
                 let c = carousel(n, active);
-                let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: n }, true, LayoutParams::default(), 0);
+                let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: n }, true, LayoutParams::default());
                 let active_w = layout[active].1.width;
                 for (i, (_, r)) in layout.iter().enumerate() {
                     if i != active && r.width > STRIP_W {
@@ -628,7 +621,7 @@ mod tests {
 
     #[test]
     fn mosaic_tile_count_capped_to_n() {
-        let layout = compute_layout(&carousel(3, 0), FHD, DisplayMode::Mosaic { tile_count: 99 }, true, LayoutParams::default(), 0);
+        let layout = compute_layout(&carousel(3, 0), FHD, DisplayMode::Mosaic { tile_count: 99 }, true, LayoutParams::default());
         for (_, r) in &layout {
             assert!(r.width > STRIP_W, "tile_count>n: all windows should be tiles");
         }
@@ -637,7 +630,7 @@ mod tests {
     #[test]
     fn mosaic_single_window_fills_screen() {
         for tc in [1, 2, 5] {
-            let layout = compute_layout(&carousel(1, 0), FHD, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default(), 0);
+            let layout = compute_layout(&carousel(1, 0), FHD, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default());
             assert_eq!(layout[0].1, FHD);
         }
     }
@@ -649,7 +642,7 @@ mod tests {
         for n in 3..=6 {
             for tc in 1..n {
                 let c = carousel(n, n / 2); // active in middle → strips on both sides
-                let layout = compute_layout(&c, scr, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default(), 0);
+                let layout = compute_layout(&c, scr, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default());
                 let left_h: i32 = layout.iter()
                     .filter(|(_, r)| r.width == STRIP_W && r.x == scr.x)
                     .map(|(_, r)| r.height)
@@ -674,38 +667,56 @@ mod tests {
         }
     }
 
-    /// Viewport uses minimal shift: only moves when the active window exits the visible range.
-    ///
-    /// Scenario (n=3, tile_count=2, windows = [a, b, c]):
-    ///   navigate: 0→1→2→back to 1
-    ///   vp:       [0,1]→[0,1]→[1,2]→[1,2]  (not [0,1] on the last step)
+    /// Circular viewport: active is always the leftmost tile.
+    /// When active + tc > n, the viewport wraps around the end of the array.
     #[test]
-    fn mosaic_viewport_minimal_shift() {
-        // Simulate the navigation sequence with evolving prev_vp_start.
-        let (n, tc) = (3, 2);
-        // active=0, fresh start
-        let vp0 = compute_viewport_start(0, tc, n, 0);
-        assert_eq!(vp0, 0, "active=0: vp=[0,1]");
-        // active=1, prev=0: 1 still in [0,2) → no shift
-        let vp1 = compute_viewport_start(1, tc, n, vp0);
-        assert_eq!(vp1, 0, "active=1 from prev=0: no shift, vp=[0,1]");
-        // active=2, prev=0: 2 >= 2 → scroll right
-        let vp2 = compute_viewport_start(2, tc, n, vp1);
-        assert_eq!(vp2, 1, "active=2 from prev=0: scroll right, vp=[1,2]");
-        // navigate prev: active=1, prev=1: 1 still in [1,3) → no shift
-        let vp3 = compute_viewport_start(1, tc, n, vp2);
-        assert_eq!(vp3, 1, "active=1 from prev=1: no shift, vp=[1,2]  ← was the bug");
-
-        // Navigate left out of viewport: active=0, prev=1 → scroll left
-        let vp4 = compute_viewport_start(0, tc, n, vp3);
-        assert_eq!(vp4, 0, "active=0 from prev=1: scroll left, vp=[0,1]");
-
-        // n=5, tile_count=3: stale prev clamped correctly when n shrinks
-        assert_eq!(compute_viewport_start(1, 3, 5, 0), 0);
-        assert_eq!(compute_viewport_start(3, 3, 5, 0), 1, "3 >= 0+3: scroll right");
-        assert_eq!(compute_viewport_start(2, 3, 5, 1), 1, "2 in [1,4): no shift");
-        assert_eq!(compute_viewport_start(4, 3, 5, 1), 2, "4 >= 1+3: scroll right");
-        assert_eq!(compute_viewport_start(0, 3, 5, 2), 0, "0 < 2: scroll left");
+    fn mosaic_circular_viewport() {
+        // n=4, tc=2: each active position produces the expected tile pair.
+        // active=0: tiles=[0,1], right strips=[2,3]
+        {
+            let c = carousel(4, 0);
+            let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: 2 }, true, LayoutParams::default());
+            // windows[0] and windows[1] should be tiles (wider than STRIP_W)
+            assert!(layout[0].1.width > STRIP_W, "active=0 tile 0");
+            assert!(layout[1].1.width > STRIP_W, "active=0 tile 1");
+            assert_eq!(layout[2].1.width, STRIP_W, "active=0 right strip 0");
+            assert_eq!(layout[3].1.width, STRIP_W, "active=0 right strip 1");
+            // Active (windows[0]) is at leftmost tile position.
+            assert!(layout[0].1.x <= layout[1].1.x, "active left of sibling");
+        }
+        // active=3 (wrap): tiles=[3,0], right strips=[1,2], no left strips
+        {
+            let c = carousel(4, 3);
+            let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: 2 }, true, LayoutParams::default());
+            assert!(layout[3].1.width > STRIP_W, "active=3 tile");
+            assert!(layout[0].1.width > STRIP_W, "active=3 wrapped tile");
+            assert_eq!(layout[1].1.width, STRIP_W, "active=3 right strip 0");
+            assert_eq!(layout[2].1.width, STRIP_W, "active=3 right strip 1");
+            // active (windows[3]) is leftmost — has smaller x than wrapped sibling (windows[0]).
+            assert!(layout[3].1.x < layout[0].1.x, "active=3 should be left of wrapped sibling");
+            // No left strips: left edge of active should be at screen.x
+            assert_eq!(layout[3].1.x, FHD.x, "active=3 no left strips → x=screen.x");
+        }
+        // active=2, n=4, tc=3 (wrap): tiles=[2,3,0], right strip=[1]
+        {
+            let c = carousel(4, 2);
+            let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: 3 }, true, LayoutParams::default());
+            assert!(layout[2].1.width > STRIP_W, "active=2 tile");
+            assert!(layout[3].1.width > STRIP_W, "wrap tile 3");
+            assert!(layout[0].1.width > STRIP_W, "wrap tile 0");
+            assert_eq!(layout[1].1.width, STRIP_W, "right strip 1");
+        }
+        // active=4, n=5, tc=2 (wrap): tiles=[4,0], right strips=[1,2,3]
+        {
+            let c = carousel(5, 4);
+            let layout = compute_layout(&c, FHD, DisplayMode::Mosaic { tile_count: 2 }, true, LayoutParams::default());
+            assert!(layout[4].1.width > STRIP_W, "active=4 tile");
+            assert!(layout[0].1.width > STRIP_W, "wrapped tile 0");
+            assert_eq!(layout[1].1.width, STRIP_W);
+            assert_eq!(layout[2].1.width, STRIP_W);
+            assert_eq!(layout[3].1.width, STRIP_W);
+            assert_eq!(layout[4].1.x, FHD.x, "no left strips");
+        }
     }
 
     #[test]
@@ -715,7 +726,7 @@ mod tests {
                 for tc in [2, 3, 4] {
                     for active in [0, n / 2, n - 1] {
                         let c = carousel(n, active);
-                        let layout = compute_layout(&c, scr, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default(), 0);
+                        let layout = compute_layout(&c, scr, DisplayMode::Mosaic { tile_count: tc }, true, LayoutParams::default());
                         for (_, r) in &layout {
                             assert!(r.width > 0);
                             assert!(r.height > 0);
