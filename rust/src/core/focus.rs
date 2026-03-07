@@ -1,4 +1,10 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+/// After this delay, stale entries no longer block focus events.
+/// This allows mouse clicks on previously-navigated-from windows to work
+/// normally once enough time has passed since the last navigation.
+const STALE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Pure focus state machine — no win32 calls, fully unit-testable.
 ///
@@ -15,11 +21,15 @@ pub struct FocusMachine {
     pub nav_src: Option<u64>,
     /// HWNDs whose delayed EVENT_SYSTEM_FOREGROUND must be discarded.
     pub stale_focus: HashSet<u64>,
+    /// When `stale_focus` was last populated.  Entries older than STALE_TIMEOUT
+    /// are treated as expired — mouse clicks after a navigation cooldown land
+    /// normally rather than being blocked.
+    pub stale_created: Option<Instant>,
     /// Last HWND that legitimately received focus.
     /// Used to re-assert focus when a stale event steals it back.
     pub last_focused: Option<u64>,
     /// When the current navigation started (for timeout detection).
-    pub nav_started: Option<std::time::Instant>,
+    pub nav_started: Option<Instant>,
 }
 
 impl Default for FocusMachine {
@@ -29,9 +39,10 @@ impl Default for FocusMachine {
 impl FocusMachine {
     pub fn new() -> Self {
         Self {
-            nav_target:  None,
-            nav_src:     None,
-            stale_focus: HashSet::new(),
+            nav_target:   None,
+            nav_src:      None,
+            stale_focus:  HashSet::new(),
+            stale_created: None,
             last_focused: None,
             nav_started:  None,
         }
@@ -42,11 +53,13 @@ impl FocusMachine {
     /// Start a new navigation.  Supersedes any in-flight navigation by moving
     /// the old target and source into `stale_focus`.
     pub fn begin_nav(&mut self, target: u64, src: Option<u64>) {
-        if let Some(old) = self.nav_target.take() { self.stale_focus.insert(old); }
-        if let Some(old) = self.nav_src.take()    { self.stale_focus.insert(old); }
+        let mut added = false;
+        if let Some(old) = self.nav_target.take() { self.stale_focus.insert(old); added = true; }
+        if let Some(old) = self.nav_src.take()    { self.stale_focus.insert(old); added = true; }
+        if added { self.stale_created = Some(Instant::now()); }
         self.nav_target  = Some(target);
         self.nav_src     = src.filter(|&s| s != target);
-        self.nav_started = Some(std::time::Instant::now());
+        self.nav_started = Some(Instant::now());
         // The new target must NOT be in stale_focus — we want to receive its event.
         self.stale_focus.remove(&target);
     }
@@ -54,8 +67,10 @@ impl FocusMachine {
     /// Abort the in-flight navigation (e.g. user clicked somewhere else, or timeout).
     /// Both target and source go to `stale_focus`.
     pub fn abort_nav(&mut self) {
-        if let Some(old) = self.nav_target.take() { self.stale_focus.insert(old); }
-        if let Some(old) = self.nav_src.take()    { self.stale_focus.insert(old); }
+        let mut added = false;
+        if let Some(old) = self.nav_target.take() { self.stale_focus.insert(old); added = true; }
+        if let Some(old) = self.nav_src.take()    { self.stale_focus.insert(old); added = true; }
+        if added { self.stale_created = Some(Instant::now()); }
         self.nav_started = None;
     }
 
@@ -75,8 +90,14 @@ impl FocusMachine {
     {
         // ── Stale event? ────────────────────────────────────────────────────
         if self.stale_focus.remove(&hwnd) {
-            let refocus = self.last_focused.filter(|&c| c != hwnd);
-            return OnForegroundDecision::Stale { refocus };
+            let still_fresh = self.stale_created
+                .map(|t| t.elapsed() < STALE_TIMEOUT)
+                .unwrap_or(false);
+            if still_fresh {
+                let refocus = self.last_focused.filter(|&c| c != hwnd);
+                return OnForegroundDecision::Stale { refocus };
+            }
+            // Stale entry expired — fall through to normal processing.
         }
 
         // ── Navigation in flight? ───────────────────────────────────────────
@@ -85,7 +106,10 @@ impl FocusMachine {
                 // Target reached — move source to stale.
                 self.nav_target = None;
                 self.nav_started = None;
-                if let Some(src) = self.nav_src.take() { self.stale_focus.insert(src); }
+                if let Some(src) = self.nav_src.take() {
+                    self.stale_focus.insert(src);
+                    self.stale_created = Some(Instant::now());
+                }
                 // Fall through to normal processing.
             } else if is_tracked && !os_fg_is_target {
                 // A different tracked window got focus and the OS agrees it is
@@ -94,6 +118,7 @@ impl FocusMachine {
                 self.nav_target  = None;
                 self.nav_started = None;
                 if let Some(src) = self.nav_src.take() { self.stale_focus.insert(src); }
+                self.stale_created = Some(Instant::now());
                 // Fall through to normal processing.
             } else {
                 // Untracked/system window, OR tracked but OS foreground is
@@ -120,9 +145,7 @@ impl FocusMachine {
     /// 1. nav_target already foreground → confirm immediately (no-op SetForegroundWindow).
     /// 2. nav_target pending for > timeout → abort (SetForegroundWindow rejected, e.g. browser).
     ///    Returns the actual foreground window so the caller can realign the border.
-    pub fn tick_heal(&mut self, current_fg: Option<u64>, timeout: std::time::Duration)
-        -> TickHealResult
-    {
+    pub fn tick_heal(&mut self, current_fg: Option<u64>, timeout: Duration) -> TickHealResult {
         let target = match self.nav_target {
             Some(t) => t,
             None    => return TickHealResult::Idle,
@@ -133,7 +156,10 @@ impl FocusMachine {
             self.nav_target  = None;
             self.nav_started = None;
             self.last_focused = Some(target);
-            if let Some(src) = self.nav_src.take() { self.stale_focus.insert(src); }
+            if let Some(src) = self.nav_src.take() {
+                self.stale_focus.insert(src);
+                self.stale_created = Some(Instant::now());
+            }
             return TickHealResult::Confirmed(target);
         }
 
@@ -142,11 +168,21 @@ impl FocusMachine {
             // SetForegroundWindow was rejected (browser, locked foreground, etc.).
             // Abort nav: both target and src go stale, realign to actual fg.
             self.abort_nav();
-            self.nav_started = None;
             return TickHealResult::TimedOut { actual_fg: current_fg };
         }
 
         TickHealResult::Pending
+    }
+
+    /// Expire stale entries older than STALE_TIMEOUT.
+    /// Call from the 60fps tick so mouse clicks are unblocked after the cooldown.
+    pub fn cleanup_stale(&mut self) {
+        if let Some(t) = self.stale_created {
+            if t.elapsed() >= STALE_TIMEOUT {
+                self.stale_focus.clear();
+                self.stale_created = None;
+            }
+        }
     }
 
     /// Clear any reference to `hwnd` (called on window destruction).
@@ -188,12 +224,25 @@ pub enum OnForegroundDecision {
 mod tests {
     use super::*;
 
+    /// Insert `hwnd` as a fresh stale entry (simulates a just-completed navigation).
+    fn fresh_stale(m: &mut FocusMachine, hwnd: u64) {
+        m.stale_focus.insert(hwnd);
+        m.stale_created = Some(Instant::now());
+    }
+
+    /// Insert `hwnd` as an already-expired stale entry.
+    fn expired_stale(m: &mut FocusMachine, hwnd: u64) {
+        m.stale_focus.insert(hwnd);
+        // Back-date by STALE_TIMEOUT + 1ms so elapsed() >= STALE_TIMEOUT.
+        m.stale_created = Some(Instant::now() - STALE_TIMEOUT - Duration::from_millis(1));
+    }
+
     // ── Stale discard & re-assertion ─────────────────────────────────────────
 
     #[test]
     fn stale_event_refocuses_last_focused() {
         let mut m = FocusMachine::new();
-        m.stale_focus.insert(0xA);
+        fresh_stale(&mut m, 0xA);
         m.last_focused = Some(0xB);
 
         let d = m.on_foreground(0xA, false, false);
@@ -204,7 +253,7 @@ mod tests {
     #[test]
     fn stale_event_no_refocus_when_same_as_last_focused() {
         let mut m = FocusMachine::new();
-        m.stale_focus.insert(0xA);
+        fresh_stale(&mut m, 0xA);
         m.last_focused = Some(0xA);
 
         let d = m.on_foreground(0xA, false, false);
@@ -214,11 +263,45 @@ mod tests {
     #[test]
     fn stale_event_no_refocus_when_last_focused_unknown() {
         let mut m = FocusMachine::new();
-        m.stale_focus.insert(0xA);
+        fresh_stale(&mut m, 0xA);
         // last_focused is None
 
         let d = m.on_foreground(0xA, false, false);
         assert_eq!(d, OnForegroundDecision::Stale { refocus: None });
+    }
+
+    #[test]
+    fn expired_stale_is_treated_as_normal_focus() {
+        // User navigated A→B; 500ms+ later they click A via mouse.
+        // A's stale entry should be expired — it must be processed normally.
+        let mut m = FocusMachine::new();
+        expired_stale(&mut m, 0xA);
+        m.last_focused = Some(0xB);
+
+        let d = m.on_foreground(0xA, true, false);
+        // Should NOT return Stale — should fall through to Process (no nav in flight).
+        assert_eq!(d, OnForegroundDecision::Process,
+            "expired stale should not block a mouse click");
+    }
+
+    #[test]
+    fn cleanup_stale_clears_after_timeout() {
+        let mut m = FocusMachine::new();
+        expired_stale(&mut m, 0xA);
+        assert!(!m.stale_focus.is_empty());
+
+        m.cleanup_stale();
+        assert!(m.stale_focus.is_empty(), "cleanup should have cleared expired entries");
+        assert!(m.stale_created.is_none());
+    }
+
+    #[test]
+    fn cleanup_stale_does_not_clear_fresh_entries() {
+        let mut m = FocusMachine::new();
+        fresh_stale(&mut m, 0xA);
+
+        m.cleanup_stale();
+        assert!(m.stale_focus.contains(&0xA), "fresh entries must not be cleared");
     }
 
     // ── Navigation confirmation ───────────────────────────────────────────────
@@ -274,10 +357,6 @@ mod tests {
 
     #[test]
     fn tracked_secondary_window_does_not_abort_nav_when_os_fg_is_target() {
-        // Hypothesis A scenario: nav to B (e.g. VS Code main window).
-        // A secondary VS Code top-level window (C, tracked) fires
-        // EVENT_SYSTEM_FOREGROUND, but OS foreground is already B.
-        // Nav must NOT be aborted.
         let mut m = FocusMachine::new();
         m.begin_nav(0xB, Some(0xA));
 
@@ -288,8 +367,6 @@ mod tests {
 
     #[test]
     fn tracked_different_app_aborts_nav_when_os_fg_is_not_target() {
-        // User clicked window C (different app) while nav to B was in flight.
-        // Nav must be aborted.
         let mut m = FocusMachine::new();
         m.begin_nav(0xB, Some(0xA));
 
@@ -303,20 +380,15 @@ mod tests {
 
     #[test]
     fn begin_nav_removes_target_from_stale() {
-        // Scenario: A→B confirmed (A goes to stale), then user navigates back to A.
-        // A's EVENT_SYSTEM_FOREGROUND must NOT be discarded as stale.
         let mut m = FocusMachine::new();
         m.begin_nav(0xB, Some(0xA));
-        // Simulate B confirmed: A moves to stale_focus
         m.on_foreground(0xB, true, false);
         m.set_last_focused(0xB);
         assert!(m.stale_focus.contains(&0xA), "A should be stale after B confirmed");
 
-        // Now navigate back to A — A must be removed from stale_focus
         m.begin_nav(0xA, Some(0xB));
         assert!(!m.stale_focus.contains(&0xA), "A must not be stale when it is the nav target");
 
-        // A's confirmation event should land normally
         let d = m.on_foreground(0xA, true, false);
         assert_eq!(d, OnForegroundDecision::Process);
         assert_eq!(m.nav_target, None);
@@ -343,8 +415,8 @@ mod tests {
 
     // ── Tick healing ─────────────────────────────────────────────────────────
 
-    fn instant_timeout() -> std::time::Duration { std::time::Duration::ZERO }
-    fn long_timeout()    -> std::time::Duration { std::time::Duration::from_secs(60) }
+    fn instant_timeout() -> Duration { Duration::ZERO }
+    fn long_timeout()    -> Duration { Duration::from_secs(60) }
 
     #[test]
     fn tick_heal_confirms_when_already_foreground() {
@@ -379,11 +451,9 @@ mod tests {
     fn tick_heal_times_out_and_aborts_nav() {
         let mut m = FocusMachine::new();
         m.begin_nav(0xB, Some(0xA));
-        // Simulate elapsed time by using zero timeout
         let r = m.tick_heal(Some(0xA), instant_timeout());
         assert_eq!(r, TickHealResult::TimedOut { actual_fg: Some(0xA) });
         assert_eq!(m.nav_target, None, "nav aborted");
-        // Both target and src are stale after timeout
         assert!(m.stale_focus.contains(&0xB));
         assert!(m.stale_focus.contains(&0xA));
     }

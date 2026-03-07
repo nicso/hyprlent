@@ -70,7 +70,10 @@ impl AppState {
 
         match self.focus.on_foreground(hwnd, is_tracked, os_fg_is_target) {
             OnForegroundDecision::Stale { refocus } => {
-                log!("on_foreground: stale 0x{hwnd:X} (os_fg=0x{os_fg:X})");
+                let age_ms = self.focus.stale_created
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0);
+                log!("on_foreground: stale 0x{hwnd:X} (os_fg=0x{os_fg:X} stale_age={age_ms}ms)");
                 if let Some(correct) = refocus {
                     if self.focus.nav_target.is_none() {
                         log!("  re-asserting focus → 0x{correct:X}");
@@ -365,6 +368,9 @@ impl AppState {
 
     /// Called at ~60fps. Handles nav confirmation / timeout.
     pub fn tick(&mut self) {
+        // Expire stale focus entries — unblocks mouse clicks after the cooldown.
+        self.focus.cleanup_stale();
+
         // Timeout: 500ms — generous, SetForegroundWindow should confirm within 1-2 frames.
         const NAV_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
         let current_fg = win32::get_foreground_window();

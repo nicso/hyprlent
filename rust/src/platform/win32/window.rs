@@ -177,10 +177,14 @@ pub fn set_foreground_window(raw: u64) {
             && fg_tid != cur_tid
             && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
+        tracing::info!(
+            "SetForegroundWindow(0x{:X}) ok={ok} attached={attached} fg_tid={fg_tid}",
+            hwnd.0 as u64,
+        );
     }
 }
 
