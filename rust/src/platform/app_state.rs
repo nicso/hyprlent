@@ -2,8 +2,10 @@ use crate::log;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::config::Config;
+use crate::core::animation::{AnimationEngine, Easing};
 use crate::core::carousel::Carousel;
 use crate::core::focus::{FocusMachine, OnForegroundDecision, TickHealResult};
 use crate::core::layout::compute_layout;
@@ -33,10 +35,16 @@ pub struct AppState {
     pub config:        Config,
     /// Path to hyprlent.toml — used by save_config().
     pub config_path:   PathBuf,
+    /// In-flight window animations (tiles only).
+    pub animation:     AnimationEngine,
 }
 
 impl AppState {
     pub fn new(console_hwnd: Option<u64>, config: Config, config_path: PathBuf) -> Self {
+        let animation = AnimationEngine::new(
+            Duration::from_millis(config.animation_ms as u64),
+            Easing::from_str(&config.animation_easing),
+        );
         Self {
             carousels:      HashMap::new(),
             win_monitor:    HashMap::new(),
@@ -49,6 +57,7 @@ impl AppState {
             original_rects: HashMap::new(),
             config,
             config_path,
+            animation,
         }
     }
 
@@ -161,6 +170,7 @@ impl AppState {
 
     pub fn on_destroyed(&mut self, hwnd: u64) {
         self.focus.on_destroyed(hwnd);
+        self.animation.clear(hwnd);
         if let Some(hmon) = self.win_monitor.remove(&hwnd) {
             log!("on_destroyed 0x{hwnd:X} mon={hmon}");
             self.win_frac.remove(&hwnd);
@@ -317,8 +327,20 @@ impl AppState {
                 log!("  {label} 0x{:X} \"{}\" ({},{} {}x{})",
                      wid.0, win32::get_window_title_raw(wid.0),
                      rect.x, rect.y, rect.width, rect.height);
-                win32::set_window_pos(wid.0, *rect);
+                // Start/redirect animation from current position to target.
+                // Falls back to the target rect itself if get_window_rect fails.
+                let from = self.animation.current_rect(wid.0)
+                    .or_else(|| win32::get_window_rect(wid.0))
+                    .unwrap_or(*rect);
+                self.animation.set_target(wid.0, from, *rect);
+                // Snap immediately when animation is disabled (duration=0)
+                // or when there is no position change.
+                if !self.animation.is_animating(wid.0) {
+                    win32::set_window_pos(wid.0, *rect);
+                }
             } else {
+                // Strip: clear any animation, park the real window off-screen.
+                self.animation.clear(wid.0);
                 let title = win32::get_window_title_raw(wid.0);
                 log!("  strip[{bx}] 0x{:X} \"{title}\" ({},{} {}x{})",
                      wid.0, rect.x, rect.y, rect.width, rect.height);
@@ -366,10 +388,15 @@ impl AppState {
         for hmon in hmons { self.apply_layout(hmon); }
     }
 
-    /// Called at ~60fps. Handles nav confirmation / timeout.
+    /// Called at ~60fps. Advances animations and handles nav confirmation / timeout.
     pub fn tick(&mut self) {
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
+
+        // Apply interpolated positions for all in-flight animations.
+        for (id, rect) in self.animation.tick() {
+            win32::set_window_pos(id, rect);
+        }
 
         // Timeout: 500ms — generous, SetForegroundWindow should confirm within 1-2 frames.
         const NAV_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -403,6 +430,8 @@ impl AppState {
 
     /// Restore every tracked window to its original rect and hide all overlays.
     pub fn restore_all(&mut self) {
+        // Stop all animations before restoring — we want immediate snap.
+        self.animation = AnimationEngine::new(Duration::ZERO, Easing::Linear);
         if let Some(border) = self.border_hwnd {
             win32::hide_border(border);
         }
