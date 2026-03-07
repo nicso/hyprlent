@@ -1,9 +1,9 @@
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow,
 };
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 use crate::core::model::Rect;
 
@@ -47,6 +47,15 @@ unsafe extern "system" fn monitor_enum_proc(
         results.push((hmon.0 as isize, r));
     }
     BOOL(1)
+}
+
+/// Return the HMONITOR under the current cursor position.
+pub fn get_monitor_for_cursor() -> isize {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST).0 as isize
+    }
 }
 
 /// Move the mouse cursor to the centre of a monitor's work area.

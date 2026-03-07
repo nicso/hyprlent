@@ -197,29 +197,23 @@ pub fn setup_ctrl_handler() {
 
 pub fn message_loop(
     mut on_hotkey: impl FnMut(i32),
-    mut on_tick:   impl FnMut(), // ~60fps animation tick
-    mut on_config: impl FnMut(), // 1s config hot-reload
+    mut on_tick:   impl FnMut(), // ~60fps tick
 ) {
     unsafe {
-        // hWnd=NULL: nIDEvent hint is ignored, Windows returns the actual ID.
-        let tick_timer = SetTimer(None, 0, 16,   None); // ~60fps
-        let cfg_timer  = SetTimer(None, 0, 1000, None); // 1s
-        if tick_timer == 0 { tracing::warn!("animation timer failed"); }
-        if cfg_timer  == 0 { tracing::warn!("config timer failed"); }
+        let tick_timer = SetTimer(None, 0, 16, None); // ~60fps
+        if tick_timer == 0 { tracing::warn!("tick timer failed"); }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY {
                 on_hotkey(msg.wParam.0 as i32);
-            } else if msg.message == WM_TIMER {
-                if msg.wParam.0 == tick_timer { on_tick(); }
-                else if msg.wParam.0 == cfg_timer { on_config(); }
+            } else if msg.message == WM_TIMER && msg.wParam.0 == tick_timer {
+                on_tick();
             } else {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
         if tick_timer != 0 { let _ = KillTimer(None, tick_timer); }
-        if cfg_timer  != 0 { let _ = KillTimer(None, cfg_timer);  }
     }
 }

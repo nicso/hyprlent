@@ -115,7 +115,7 @@ fn main() {
         if let Ok(mut s) = app.lock() { s.save_config(); }
     }
 
-    // Apply display config (border/bandeau colours & sizes) from loaded config
+    // Apply display config (border colours & sizes) from loaded config
     if let Some(app) = APP.get() {
         if let Ok(s) = app.lock() { win32::apply_display_config(&s.config); }
     }
@@ -146,7 +146,6 @@ fn main() {
 
     // ── Message loop ──────────────────────────────────────────────────────────
     win32::message_loop(|id| {  // hotkey
-        // hotkey handler (below)
         let name = match id {
             HK_NAV_PREV   => "NAV_PREV",
             HK_NAV_NEXT   => "NAV_NEXT",
@@ -194,11 +193,7 @@ fn main() {
     }, || {  // 60fps tick
         let Some(app) = APP.get() else { return };
         let Ok(mut s) = app.lock() else { return };
-        s.tick_animations();
-    }, || {  // 1s config reload
-        let Some(app) = APP.get() else { return };
-        let Ok(mut s) = app.lock() else { return };
-        s.try_reload_config();
+        s.tick();
     });
 
     // Restore all windows to their original position/size before we exit
