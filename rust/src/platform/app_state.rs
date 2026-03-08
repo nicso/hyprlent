@@ -498,6 +498,9 @@ impl AppState {
             } else {
                 // Strip: clear any animation, park the real window off-screen.
                 self.animation.clear(wid.0);
+                win32::park_window(wid.0);
+                // Don't show strip overlays when the active window is fullscreen.
+                if active_frac >= FRAC_FULLSCREEN { continue; }
                 let title = win32::get_window_title_raw(wid.0);
                 log!("  strip[{bx}] 0x{:X} \"{title}\" ({},{} {}x{})",
                      wid.0, rect.x, rect.y, rect.width, rect.height);
@@ -510,7 +513,6 @@ impl AppState {
                         }
                     }
                 }
-                win32::park_window(wid.0);
                 if let Some(bh) = self.strips.get(&hmon).and_then(|p| p.get(bx)).copied() {
                     win32::show_strip(bh, *rect, &title, wid.0, bx % 2 == 1);
                 }
