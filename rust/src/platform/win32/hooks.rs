@@ -6,9 +6,11 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer,
-    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
+    CallNextHookEx, DispatchMessageW, GetMessageW,
+    KillTimer, PostThreadMessageW, SetTimer, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx,
+    HHOOK, KBDLLHOOKSTRUCT, MSG,
+    WH_KEYBOARD_LL,
 };
 
 // ─── Raw Win32 constants ──────────────────────────────────────────────────────
@@ -62,6 +64,8 @@ pub const HK_SEND_LEFT:  i32 = 16;
 pub const HK_SEND_RIGHT: i32 = 17;
 pub const HK_SEND_UP:    i32 = 18;
 pub const HK_SEND_DOWN:  i32 = 19;
+pub const HK_FAM_PREV:   i32 = 20; // Win+Shift+D — prev family member
+pub const HK_FAM_NEXT:   i32 = 21; // Win+Shift+T — next family member
 
 // ─── Keyboard hook ────────────────────────────────────────────────────────────
 
@@ -102,8 +106,8 @@ unsafe extern "system" fn keyboard_hook_proc(
                 // Win+Shift
                 (true, true,  false, false, SC_LEFT_NAV)  => Some(HK_NAV_PREV),
                 (true, true,  false, false, SC_RIGHT_NAV) => Some(HK_NAV_NEXT),
-                (true, true,  false, false, SC_UP_NAV)    => Some(HK_GROW),
-                (true, true,  false, false, SC_DOWN_NAV)  => Some(HK_SHRINK),
+                (true, true,  false, false, SC_UP_NAV)    => Some(HK_FAM_PREV),
+                (true, true,  false, false, SC_DOWN_NAV)  => Some(HK_FAM_NEXT),
                 (true, true,  false, false, SC_CLOSE)     => Some(HK_CLOSE),
                 (true, true,  false, false, SC_1)         => Some(HK_TILE_1),
                 (true, true,  false, false, SC_2)         => Some(HK_TILE_2),
@@ -112,6 +116,8 @@ unsafe extern "system" fn keyboard_hook_proc(
                 // Win+Ctrl
                 (true, false, true,  false, SC_LEFT_NAV)  => Some(HK_SWAP_LEFT),
                 (true, false, true,  false, SC_RIGHT_NAV) => Some(HK_SWAP_RIGHT),
+                (true, false, true,  false, SC_UP_NAV)    => Some(HK_GROW),
+                (true, false, true,  false, SC_DOWN_NAV)  => Some(HK_SHRINK),
                 // Win+Alt
                 (true, false, false, true,  SC_LEFT_NAV)  => Some(HK_MON_LEFT),
                 (true, false, false, true,  SC_RIGHT_NAV) => Some(HK_MON_RIGHT),

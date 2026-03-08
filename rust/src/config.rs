@@ -112,6 +112,7 @@ pub struct Config {
     /// Default false — windows appear in Z-order as enumerated by the OS.
     #[serde(default)]
     pub reload_last_workspace: bool,
+
 }
 
 fn default_strip_font_size()   -> i32    { 14 }

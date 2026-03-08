@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use crate::core::carousel::Carousel;
 use crate::core::model::{Direction, WindowId};
 use platform::app_state::{AppState, APP};
-use platform::win32::{self, *};
+use platform::win32::{self, HK_FAM_NEXT, HK_FAM_PREV, *};
 
 /// Logging macro — wraps tracing::info! for structured, filterable output.
 /// Override verbosity at runtime with the RUST_LOG env var (e.g. RUST_LOG=debug).
@@ -73,8 +73,9 @@ fn main() {
             continue;
         }
         let hmon = win32::get_monitor_for_window(w.hwnd);
+        let exe  = win32::get_window_exe_name(w.hwnd);
         let c: &mut Carousel = state.carousels.entry(hmon).or_insert_with(Carousel::new);
-        c.append(WindowId(w.hwnd));
+        c.append(WindowId(w.hwnd), &exe);
         state.win_monitor.insert(w.hwnd, hmon);
         if let Some(r) = win32::get_window_rect(w.hwnd) {
             state.original_rects.insert(w.hwnd, r);
@@ -120,7 +121,7 @@ fn main() {
 
     // Log initial carousel order per monitor
     for (hmon, c) in &state.carousels {
-        log!("=== Carousel mon={hmon} ({} fenêtres, active={}) ===",
+        log!("=== Carousel mon={hmon} ({} groupes, active={}) ===",
              c.len(), c.active_index());
         for (i, wid) in c.windows().iter().enumerate() {
             let marker = if i == c.active_index() { " ← actif" } else { "" };
@@ -164,8 +165,9 @@ fn main() {
 
     log!("=== Démarré — raccourcis actifs ===");
     log!("  Win+Shift+[R/I]        — naviguer gauche / droite");
-    log!("  Win+Shift+[D/T]        — agrandir / rétrécir");
-    log!("  Win+Ctrl+[R/I]         — swap dans le strip");
+    log!("  Win+Shift+[D/T]        — fenêtre suivante / précédente de la famille");
+    log!("  Win+Ctrl+[D/T]         — agrandir / rétrécir");
+    log!("  Win+Ctrl+[R/I]         — swap gauche / droite");
     log!("  Win+Alt+[R/I/D/T]      — focus monitor");
     log!("  Win+Alt+Ctrl+[R/I/D/T] — envoyer fenetre sur un autre écran");
     log!("  Win+Shift+[1-4]        — nombre de tiles");
@@ -189,6 +191,8 @@ fn main() {
             HK_MON_RIGHT  => "MON_RIGHT",
             HK_MON_UP     => "MON_UP",
             HK_MON_DOWN   => "MON_DOWN",
+            HK_FAM_PREV   => "FAM_PREV",
+            HK_FAM_NEXT   => "FAM_NEXT",
             _             => "?",
         };
         log!("hotkey {name}");
@@ -215,6 +219,8 @@ fn main() {
             HK_SEND_RIGHT => s.send_to_monitor(Direction::Right),
             HK_SEND_UP    => s.send_to_monitor(Direction::Up),
             HK_SEND_DOWN  => s.send_to_monitor(Direction::Down),
+            HK_FAM_PREV   => s.navigate_family_prev(),
+            HK_FAM_NEXT   => s.navigate_family_next(),
             _ => {}
         }
     }, || {  // 60fps tick
