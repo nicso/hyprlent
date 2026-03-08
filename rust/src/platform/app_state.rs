@@ -165,8 +165,9 @@ impl AppState {
             if let Some(r) = win32::get_window_rect(hwnd) {
                 self.original_rects.entry(hwnd).or_insert(r);
             }
+            let exe = win32::get_window_exe_name(hwnd);
             let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
-            c.insert_after_active(WindowId(hwnd));
+            c.insert_after_active(WindowId(hwnd), &exe);
             self.win_monitor.insert(hwnd, hmon);
             self.apply_class_frac(hwnd);
             if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
@@ -187,8 +188,9 @@ impl AppState {
                 .unwrap_or(false);
             if !in_new {
                 if let Some(c) = self.carousels.get_mut(&stored_hmon) { c.remove(WindowId(hwnd)); }
+                let exe = win32::get_window_exe_name(hwnd);
                 let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
-                c.insert_after_active(WindowId(hwnd));
+                c.insert_after_active(WindowId(hwnd), &exe);
             } else {
                 if let Some(c) = self.carousels.get_mut(&stored_hmon) { c.remove(WindowId(hwnd)); }
             }
@@ -277,6 +279,42 @@ impl AppState {
                 win32::set_foreground_window(target.0);
             }
         }
+    }
+
+    // ─── Family navigation ────────────────────────────────────────────────────
+
+    pub fn navigate_family_prev(&mut self) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        let (src, target) = {
+            let Some(c) = self.carousels.get_mut(&hmon) else { return };
+            if c.active_family_len() <= 1 { return; }
+            let src = c.active().map(|w| w.0);
+            c.family_prev();
+            (src, c.active())
+        };
+        let Some(target) = target else { return };
+        log!("navigate_family_prev → 0x{:X} \"{}\"",
+             target.0, win32::get_window_title_raw(target.0));
+        self.focus.begin_nav(target.0, src);
+        self.apply_layout(hmon);
+        win32::set_foreground_window(target.0);
+    }
+
+    pub fn navigate_family_next(&mut self) {
+        let Some((_hwnd, hmon)) = self.active_hwnd_and_monitor() else { return };
+        let (src, target) = {
+            let Some(c) = self.carousels.get_mut(&hmon) else { return };
+            if c.active_family_len() <= 1 { return; }
+            let src = c.active().map(|w| w.0);
+            c.family_next();
+            (src, c.active())
+        };
+        let Some(target) = target else { return };
+        log!("navigate_family_next → 0x{:X} \"{}\"",
+             target.0, win32::get_window_title_raw(target.0));
+        self.focus.begin_nav(target.0, src);
+        self.apply_layout(hmon);
+        win32::set_foreground_window(target.0);
     }
 
     // ─── Reorder ─────────────────────────────────────────────────────────────
@@ -412,6 +450,15 @@ impl AppState {
             let border_w  = (self.config.border_width as f32 * scale).round() as i32;
             let font_h    = (self.config.strip_font_size as f32 * scale).round() as i32;
             win32::set_scaled_sizes(border_w, font_h);
+        }
+
+        // Park inactive family members — hidden from the layout entirely.
+        let inactive: Vec<u64> = self.carousels.get(&hmon)
+            .map(|c| c.inactive_members().into_iter().map(|w| w.0).collect())
+            .unwrap_or_default();
+        for hwnd in inactive {
+            self.animation.clear(hwnd);
+            win32::park_window(hwnd);
         }
 
         // Collect tile snaps for atomic commit via DeferWindowPos.
@@ -659,15 +706,13 @@ impl AppState {
             .filter(|(_, frac)| (**frac - DEFAULT_ACTIVE_FRAC).abs() > 0.01)
             .map(|(k, &v)| (k.clone(), v))
             .collect();
-        // Save carousel order per monitor as a list of exe stems.
+        // Save group order per monitor as a list of family keys (exe stems).
         let mut workspace: HashMap<String, Vec<String>> = HashMap::new();
         for (&hmon, carousel) in &self.carousels {
             if let Some(r) = win32::get_monitor_work_area(hmon) {
                 let key = format!("{},{}", r.x, r.y);
-                let exes = carousel.windows().iter()
-                    .map(|wid| win32::get_window_exe_name(wid.0))
-                    .collect();
-                workspace.insert(key, exes);
+                let keys = carousel.group_keys().iter().map(|s| s.to_string()).collect();
+                workspace.insert(key, keys);
             }
         }
         crate::config::save(&self.config_path, &self.config, &tc_by_key, &frac_by_exe, &workspace);
@@ -692,7 +737,6 @@ impl AppState {
     /// Windows not found in the saved list are left at the end.
     /// Called once at startup after all windows have been tracked.
     pub fn apply_saved_workspace(&mut self, saved: &HashMap<String, Vec<String>>) {
-        // Build a map from monitor work-area key to HMONITOR.
         let key_to_hmon: HashMap<String, isize> = self.carousels.keys()
             .filter_map(|&hmon| {
                 win32::get_monitor_work_area(hmon)
@@ -702,19 +746,7 @@ impl AppState {
         for (key, exe_order) in saved {
             let Some(&hmon) = key_to_hmon.get(key) else { continue };
             let Some(carousel) = self.carousels.get_mut(&hmon) else { continue };
-            // Map each saved exe name to a WindowId, consuming matches in order.
-            let mut candidates: Vec<(String, WindowId)> = carousel.windows().iter()
-                .map(|&wid| (win32::get_window_exe_name(wid.0), wid))
-                .collect();
-            let mut ordered = Vec::new();
-            for want_exe in exe_order {
-                if let Some(pos) = candidates.iter().position(|(exe, _)| exe == want_exe) {
-                    ordered.push(candidates.remove(pos).1);
-                }
-            }
-            // Append windows not present in the saved order.
-            ordered.extend(candidates.into_iter().map(|(_, wid)| wid));
-            carousel.reorder(&ordered);
+            carousel.reorder(exe_order);
             log!("  workspace restored mon={hmon} ({key}) order={exe_order:?}");
         }
     }
@@ -765,8 +797,9 @@ impl AppState {
         if let Some(c) = self.carousels.get_mut(&src) { c.remove(WindowId(hwnd)); }
         self.apply_layout(src);
 
+        let exe = win32::get_window_exe_name(hwnd);
         let c = self.carousels.entry(dst).or_insert_with(Carousel::new);
-        c.insert_after_active(WindowId(hwnd));
+        c.insert_after_active(WindowId(hwnd), &exe);
         self.win_monitor.insert(hwnd, dst);
 
         win32::move_cursor_to_monitor_center(dst);

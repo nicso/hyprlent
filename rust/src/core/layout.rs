@@ -58,7 +58,8 @@ pub fn compute_layout(
     if n == 0 { return Vec::new(); }
 
     let active = carousel.active_index();
-    let windows = carousel.windows();
+    let windows_vec = carousel.windows();
+    let windows = windows_vec.as_slice();
 
     match mode {
         DisplayMode::Carousel => {
@@ -373,7 +374,7 @@ mod tests {
 
     fn carousel(n: usize, active: usize) -> Carousel {
         let mut c = Carousel::new();
-        for i in 0..n { c.append(WindowId(i as u64)); }
+        for i in 0..n { c.append(WindowId(i as u64), &i.to_string()); }
         c.set_active_index(active.min(n.saturating_sub(1)));
         c
     }

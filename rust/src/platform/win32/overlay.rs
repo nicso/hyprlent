@@ -158,7 +158,7 @@ unsafe extern "system" fn border_wnd_proc(
                 let inner: HRGN = CreateRoundRectRgn(bw,  bw,  w - bw, h - bw, inner_r, inner_r);
                 let frame: HRGN = CreateRectRgn(0, 0, 0, 0);
                 let _ = CombineRgn(frame, outer, inner, RGN_DIFF);
-                let _ = FillRgn(hdc, frame, bb);
+                _ = FillRgn(hdc, frame, bb);
                 let _ = DeleteObject(HGDIOBJ(frame.0));
                 let _ = DeleteObject(HGDIOBJ(outer.0));
                 let _ = DeleteObject(HGDIOBJ(inner.0));
