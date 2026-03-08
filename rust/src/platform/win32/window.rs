@@ -8,13 +8,14 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, IsZoomed,
+    IsWindowVisible, IsZoomed, LoadCursorW, SetCursor,
     PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT,
+    GWL_EXSTYLE, IDC_ARROW, SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT,
     SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WS_EX_TOOLWINDOW,
     HWND_NOTOPMOST, HWND_TOPMOST,
@@ -214,6 +215,13 @@ pub fn get_foreground_window() -> Option<u64> {
     if h.0.is_null() { None } else { Some(h.0 as u64) }
 }
 
+/// Returns true if the left mouse button is currently held down.
+/// Used to detect in-progress drags and avoid premature window migration.
+pub fn is_left_button_down() -> bool {
+    const VK_LBUTTON: i32 = 0x01;
+    unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16) & 0x8000 != 0 }
+}
+
 /// Set the foreground window, bypassing input focus restrictions.
 ///
 /// Two mechanisms used in combination:
@@ -225,9 +233,6 @@ pub fn get_foreground_window() -> Option<u64> {
 pub fn set_foreground_window(raw: u64) {
     let hwnd = to_hwnd(raw);
     unsafe {
-        // Attach OUR thread to the CURRENT foreground window's thread.
-        // This is the correct direction: we need our input queue unified with
-        // the window that currently holds the foreground before we can steal it.
         let fg_hwnd = GetForegroundWindow();
         let fg_tid  = GetWindowThreadProcessId(fg_hwnd, None);
         let cur_tid = GetCurrentThreadId();
@@ -239,8 +244,13 @@ pub fn set_foreground_window(raw: u64) {
         if attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
+        // AttachThreadInput shares cursor state with the target thread — if the target
+        // had a wait cursor it bleeds into ours momentarily. Reset to arrow explicitly.
+        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(arrow);
+        }
         tracing::info!(
-            "SetForegroundWindow(0x{:X}) ok={ok} attached={attached} fg_tid={fg_tid}",
+            "SetForegroundWindow(0x{:X}) ok={ok} attached={attached}",
             hwnd.0 as u64,
         );
     }

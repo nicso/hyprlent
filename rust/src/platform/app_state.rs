@@ -50,6 +50,9 @@ pub struct AppState {
     pub animation:     AnimationEngine,
     /// Mosaic viewport start per monitor — persisted across layouts for minimal-shift.
     pub vp_starts:     HashMap<isize, usize>,
+    /// Windows currently in native fullscreen (app-driven, not hyprlent's own fullscreen).
+    /// Used to avoid interfering with e.g. YouTube F11, game fullscreen.
+    native_fullscreen: std::collections::HashSet<u64>,
     /// Last-known mtime of the config file — used for hot reload.
     config_mtime:      Option<std::time::SystemTime>,
     /// Instant of the last mtime check — we only poll once per second.
@@ -73,6 +76,7 @@ impl AppState {
             border_hwnd:    win32::create_border_window(),
             strips:         HashMap::new(),
             original_rects: HashMap::new(),
+            native_fullscreen: std::collections::HashSet::new(),
             config_mtime: std::fs::metadata(&config_path)
                 .and_then(|m| m.modified()).ok(),
             reload_last_check: std::time::Instant::now(),
@@ -81,6 +85,17 @@ impl AppState {
             animation,
             vp_starts: HashMap::new(),
         }
+    }
+
+    /// Returns true if `hwnd` is currently covering the full monitor via its own
+    /// fullscreen mechanism (e.g. browser F11, game), NOT via hyprlent's FRAC_FULLSCREEN.
+    fn is_native_fullscreen(&self, hwnd: u64, hmon: isize) -> bool {
+        if self.win_frac.get(&hwnd).copied().unwrap_or(0.0) >= FRAC_FULLSCREEN {
+            return false; // hyprlent's own fullscreen — not "native"
+        }
+        let Some(win_rect) = win32::get_window_rect(hwnd) else { return false };
+        let Some(mon_rect) = win32::get_monitor_rect(hmon) else { return false };
+        win_rect == mon_rect
     }
 
     /// Returns true if `hwnd`'s executable is in the user's exclusion list.
@@ -180,7 +195,12 @@ impl AppState {
 
         // Monitor drift detection (skip during in-flight navigation).
         let stored_hmon = *self.win_monitor.get(&hwnd).unwrap();
-        if stored_hmon != hmon && self.focus.nav_target.is_none() {
+        // Also skip if the window is parked off-screen — MonitorFromWindow(-32000,y)
+        // returns the nearest monitor which is meaningless for parked strip windows.
+        let is_parked = win32::get_window_rect(hwnd)
+            .map(|r| r.x < -1000 || r.y < -1000)
+            .unwrap_or(false);
+        if stored_hmon != hmon && self.focus.nav_target.is_none() && !is_parked {
             log!("on_foreground: 0x{hwnd:X} monitor drift {stored_hmon}→{hmon}; migrating");
             self.win_monitor.insert(hwnd, hmon);
             let in_new = self.carousels.get(&hmon)
@@ -461,6 +481,23 @@ impl AppState {
             win32::park_window(hwnd);
         }
 
+        // Native fullscreen guard: if the active window is covering the full monitor
+        // via its own mechanism (browser F11, game, media player), step aside entirely.
+        // We hide overlays and return without touching the window.
+        if let Some(active) = active_wid {
+            if self.is_native_fullscreen(active.0, hmon) {
+                if self.native_fullscreen.insert(active.0) {
+                    log!("  native fullscreen start 0x{:X} \"{}\"",
+                         active.0, win32::get_window_title_raw(active.0));
+                }
+                if let Some(pool) = self.strips.get(&hmon) {
+                    for &s in pool { win32::hide_strip(s); }
+                }
+                if let Some(border) = self.border_hwnd { win32::hide_border(border); }
+                return;
+            }
+        }
+
         // Collect tile snaps for atomic commit via DeferWindowPos.
         let mut snap_batch: Vec<(u64, Rect)> = Vec::new();
         let mut bx = 0usize;
@@ -603,9 +640,72 @@ impl AppState {
         log!("config hot-reloaded");
     }
 
+    /// Detect windows that have been dragged to a different monitor and migrate them.
+    /// Only runs when the left mouse button is released (drag finished).
+    fn check_monitor_drift(&mut self) {
+        if win32::is_left_button_down() { return; }
+        if self.focus.nav_target.is_some() { return; }
+
+        // Use cursor position as the destination monitor — it's where the user
+        // dropped the window, and is reliable regardless of window size / overlap.
+        let cursor_mon = win32::get_monitor_for_cursor();
+
+        let drifted: Vec<(u64, isize)> = self.win_monitor.iter()
+            .filter_map(|(&hwnd, &stored)| {
+                // Skip parked windows (x < -1000): their position is meaningless.
+                let rect = win32::get_window_rect(hwnd)?;
+                if rect.x < -1000 || rect.y < -1000 { return None; }
+                // A window is considered dragged if it left its stored monitor.
+                let actual = win32::get_monitor_for_window(hwnd);
+                if actual != stored { Some((hwnd, stored)) } else { None }
+            })
+            .collect();
+
+        for (hwnd, src) in drifted {
+            let dst = cursor_mon;
+            if dst == src { continue; }
+            log!("monitor drift (drag): 0x{hwnd:X} mon={src} → mon={dst} (cursor)");
+            self.win_monitor.insert(hwnd, dst);
+            if let Some(c) = self.carousels.get_mut(&src) { c.remove(WindowId(hwnd)); }
+            let exe = win32::get_window_exe_name(hwnd);
+            let c = self.carousels.entry(dst).or_insert_with(Carousel::new);
+            c.insert_after_active(WindowId(hwnd), &exe);
+            if let Some(c) = self.carousels.get_mut(&dst) { c.focus(WindowId(hwnd)); }
+            self.apply_layout(src);
+            self.apply_layout(dst);
+            self.focus.begin_nav(hwnd, None);
+            win32::set_foreground_window(hwnd);
+        }
+    }
+
+    /// Poll windows in the `native_fullscreen` set; re-apply layout when any has exited FS.
+    fn check_native_fullscreen_exit(&mut self) {
+        let candidates: Vec<(u64, isize)> = self.native_fullscreen.iter()
+            .filter_map(|&hwnd| self.win_monitor.get(&hwnd).map(|&hmon| (hwnd, hmon)))
+            .collect();
+        let mut to_relayout: Vec<isize> = Vec::new();
+        for (hwnd, hmon) in candidates {
+            let rect = win32::get_window_rect(hwnd);
+            let is_parked = rect.map(|r| r.x < -1000 || r.y < -1000).unwrap_or(true);
+            if is_parked {
+                // Window was navigated away from and parked — remove from set silently.
+                // The layout that parked it already ran; no re-layout needed.
+                self.native_fullscreen.remove(&hwnd);
+            } else if !self.is_native_fullscreen(hwnd, hmon) {
+                // Window genuinely exited native FS (e.g. user pressed F11 again).
+                log!("native fullscreen ended: 0x{hwnd:X}");
+                self.native_fullscreen.remove(&hwnd);
+                to_relayout.push(hmon);
+            }
+        }
+        for hmon in to_relayout { self.apply_layout(hmon); }
+    }
+
     /// Called at ~60fps. Advances animations and handles nav confirmation / timeout.
     pub fn tick(&mut self) {
         self.try_reload_config();
+        self.check_monitor_drift();
+        self.check_native_fullscreen_exit();
 
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
@@ -835,23 +935,52 @@ impl AppState {
 fn find_neighbor(current: isize, dir: Direction, monitors: &[(isize, Rect)]) -> Option<isize> {
     use Direction::*;
     let cur = monitors.iter().find(|(h, _)| *h == current)?.1;
+    // Use monitor centres for direction testing — works correctly even when monitors
+    // are offset (not perfectly aligned) or partially overlapping in one axis.
+    let cx = cur.x + cur.width  / 2;
+    let cy = cur.y + cur.height / 2;
 
     monitors.iter()
         .filter(|(h, r)| {
-            *h != current && match dir {
-                Left  => r.x + r.width  <= cur.x,
-                Right => r.x            >= cur.x + cur.width,
-                Up    => r.y + r.height <= cur.y,
-                Down  => r.y            >= cur.y + cur.height,
+            if *h == current { return false; }
+            let rx = r.x + r.width  / 2;
+            let ry = r.y + r.height / 2;
+            match dir {
+                Left  => rx < cx,
+                Right => rx > cx,
+                Up    => ry < cy,
+                Down  => ry > cy,
             }
         })
-        .min_by_key(|(_, r)| match dir {
-            Left  => cur.x - (r.x + r.width),
-            Right => r.x - (cur.x + cur.width),
-            Up    => cur.y - (r.y + r.height),
-            Down  => r.y - (cur.y + cur.height),
+        .min_by_key(|(_, r)| {
+            let rx = r.x + r.width  / 2;
+            let ry = r.y + r.height / 2;
+            // Weight: primary-axis distance counts double to prefer monitors that are
+            // more directly in front rather than diagonally adjacent.
+            let (primary, perp) = match dir {
+                Left | Right => ((cx - rx).abs(), (cy - ry).abs()),
+                Up   | Down  => ((cy - ry).abs(), (cx - rx).abs()),
+            };
+            primary * 2 + perp
         })
         .map(|(h, _)| *h)
+        // Wrap: if no monitor in that direction, take the furthest one in the opposite direction.
+        // e.g. going Left with no left neighbour → jump to the rightmost monitor.
+        .or_else(|| {
+            monitors.iter()
+                .filter(|(h, _)| *h != current)
+                .max_by_key(|(_, r)| {
+                    let rx = r.x + r.width  / 2;
+                    let ry = r.y + r.height / 2;
+                    match dir {
+                        Left  => rx - cx, // furthest right
+                        Right => cx - rx, // furthest left
+                        Up    => ry - cy, // furthest down
+                        Down  => cy - ry, // furthest up
+                    }
+                })
+                .map(|(h, _)| *h)
+        })
 }
 
 // ─── tests ────────────────────────────────────────────────────────────────────
@@ -882,13 +1011,13 @@ mod tests {
     }
 
     #[test]
-    fn left_from_leftmost_is_none() {
-        assert_eq!(find_neighbor(1, Direction::Left, &horizontal_pair()), None);
+    fn left_from_leftmost_wraps_to_rightmost() {
+        assert_eq!(find_neighbor(1, Direction::Left, &horizontal_pair()), Some(2));
     }
 
     #[test]
-    fn right_from_rightmost_is_none() {
-        assert_eq!(find_neighbor(2, Direction::Right, &horizontal_pair()), None);
+    fn right_from_rightmost_wraps_to_leftmost() {
+        assert_eq!(find_neighbor(2, Direction::Right, &horizontal_pair()), Some(1));
     }
 
     #[test]
@@ -904,8 +1033,9 @@ mod tests {
         ];
         assert_eq!(find_neighbor(1, Direction::Down, &monitors), Some(2));
         assert_eq!(find_neighbor(2, Direction::Up,   &monitors), Some(1));
-        assert_eq!(find_neighbor(1, Direction::Up,   &monitors), None);
-        assert_eq!(find_neighbor(2, Direction::Down, &monitors), None);
+        // wrap
+        assert_eq!(find_neighbor(1, Direction::Up,   &monitors), Some(2));
+        assert_eq!(find_neighbor(2, Direction::Down, &monitors), Some(1));
     }
 
     #[test]
