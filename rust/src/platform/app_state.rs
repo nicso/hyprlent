@@ -57,6 +57,11 @@ pub struct AppState {
     config_mtime:      Option<std::time::SystemTime>,
     /// Instant of the last mtime check — we only poll once per second.
     reload_last_check: std::time::Instant,
+    /// Cached exe stem per HWND — avoids repeated OpenProcess/QueryFullProcessImageName.
+    exe_cache:         HashMap<u64, String>,
+    /// Windows tracked without a title yet (EVENT_SYSTEM_FOREGROUND fired before title was set).
+    /// Re-validated after PENDING_VALIDATION_DELAY; removed if still invalid.
+    pending_validation: Vec<(u64, std::time::Instant)>,
 }
 
 impl AppState {
@@ -84,7 +89,17 @@ impl AppState {
             config_path,
             animation,
             vp_starts: HashMap::new(),
+            exe_cache: HashMap::new(),
+            pending_validation: Vec::new(),
         }
+    }
+
+    /// Return the cached exe stem for `hwnd`, querying the OS on first access.
+    fn cached_exe(&mut self, hwnd: u64) -> String {
+        if let Some(e) = self.exe_cache.get(&hwnd) { return e.clone(); }
+        let exe = win32::get_window_exe_name(hwnd);
+        self.exe_cache.insert(hwnd, exe.clone());
+        exe
     }
 
     /// Returns true if `hwnd` is currently covering the full monitor via its own
@@ -99,9 +114,9 @@ impl AppState {
     }
 
     /// Returns true if `hwnd`'s executable is in the user's exclusion list.
-    pub fn is_excluded(&self, hwnd: u64) -> bool {
+    pub fn is_excluded(&mut self, hwnd: u64) -> bool {
         if self.config.exclude_exes.is_empty() { return false; }
-        let exe = win32::get_window_exe_name(hwnd);
+        let exe = self.cached_exe(hwnd);
         if exe.is_empty() { return false; }
         self.config.exclude_exes.iter()
             .any(|e| e.eq_ignore_ascii_case(&exe))
@@ -172,7 +187,7 @@ impl AppState {
             let class = win32::get_window_class_raw(hwnd);
             let title = win32::get_window_title_raw(hwnd);
             if self.is_excluded(hwnd) {
-                let exe = win32::get_window_exe_name(hwnd);
+                let exe = self.cached_exe(hwnd);
                 log!("on_foreground SKIP 0x{hwnd:X} exe=\"{exe}\" (excluded)");
                 return;
             }
@@ -180,7 +195,7 @@ impl AppState {
             if let Some(r) = win32::get_window_rect(hwnd) {
                 self.original_rects.entry(hwnd).or_insert(r);
             }
-            let exe = win32::get_window_exe_name(hwnd);
+            let exe = self.cached_exe(hwnd);
             let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
             c.insert_after_active(WindowId(hwnd), &exe);
             self.win_monitor.insert(hwnd, hmon);
@@ -188,19 +203,23 @@ impl AppState {
             if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
             self.apply_layout(hmon);
             self.focus.set_last_focused(hwnd);
+            // Title empty at tracking time — schedule deferred validity check.
+            if title.is_empty() {
+                self.pending_validation.push((hwnd, std::time::Instant::now()));
+            }
             return;
         }
 
         // ── Known window ─────────────────────────────────────────────────────
 
         // Monitor drift detection (skip during in-flight navigation).
-        let stored_hmon = *self.win_monitor.get(&hwnd).unwrap();
+        let stored_hmon = *self.win_monitor.get(&hwnd)
+            .expect("win_monitor invariant: known window must have stored monitor");
         // Also skip if the window is parked off-screen — MonitorFromWindow(-32000,y)
         // returns the nearest monitor which is meaningless for parked strip windows.
-        let is_parked = win32::get_window_rect(hwnd)
-            .map(|r| r.x < -1000 || r.y < -1000)
-            .unwrap_or(false);
-        if stored_hmon != hmon && self.focus.nav_target.is_none() && !is_parked {
+        if stored_hmon != hmon && self.focus.nav_target.is_none()
+            && !win32::is_window_parked(hwnd)
+        {
             log!("on_foreground: 0x{hwnd:X} monitor drift {stored_hmon}→{hmon}; migrating");
             self.win_monitor.insert(hwnd, hmon);
             let in_new = self.carousels.get(&hmon)
@@ -208,7 +227,7 @@ impl AppState {
                 .unwrap_or(false);
             if !in_new {
                 if let Some(c) = self.carousels.get_mut(&stored_hmon) { c.remove(WindowId(hwnd)); }
-                let exe = win32::get_window_exe_name(hwnd);
+                let exe = self.cached_exe(hwnd);
                 let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
                 c.insert_after_active(WindowId(hwnd), &exe);
             } else {
@@ -245,6 +264,7 @@ impl AppState {
     pub fn on_destroyed(&mut self, hwnd: u64) {
         self.focus.on_destroyed(hwnd);
         self.animation.clear(hwnd);
+        self.exe_cache.remove(&hwnd);
         if let Some(hmon) = self.win_monitor.remove(&hwnd) {
             log!("on_destroyed 0x{hwnd:X} mon={hmon}");
             self.win_frac.remove(&hwnd);
@@ -253,6 +273,17 @@ impl AppState {
             }
             self.apply_layout(hmon);
         }
+    }
+
+    /// Focus `hwnd` via a strip click — updates the carousel, sets nav state,
+    /// and calls our enhanced set_foreground_window (with AttachThreadInput).
+    pub fn click_focus(&mut self, hwnd: u64) {
+        let Some(&hmon) = self.win_monitor.get(&hwnd) else { return };
+        let src = self.carousels.get(&hmon).and_then(|c| c.active()).map(|w| w.0);
+        if let Some(c) = self.carousels.get_mut(&hmon) { c.focus(WindowId(hwnd)); }
+        self.focus.begin_nav(hwnd, src);
+        self.apply_layout(hmon);
+        win32::set_foreground_window(hwnd);
     }
 
     // ─── Navigation ───────────────────────────────────────────────────────────
@@ -361,7 +392,7 @@ impl AppState {
         let next = FRAC_STEPS.iter().find(|&&f| f > frac + 0.01).copied().unwrap_or(*FRAC_STEPS.last().unwrap());
         log!("grow 0x{hwnd:X} {frac:.2} → {next:.2}");
         self.win_frac.insert(hwnd, next);
-        let exe = win32::get_window_exe_name(hwnd);
+        let exe = self.cached_exe(hwnd);
         if !exe.is_empty() { self.exe_fracs.insert(exe, next); }
         self.apply_layout(hmon);
         self.save_config();
@@ -378,7 +409,7 @@ impl AppState {
                     win32::restore_window_from_fullscreen(hwnd);
                 }
                 self.win_frac.insert(hwnd, f);
-                let exe = win32::get_window_exe_name(hwnd);
+                let exe = self.cached_exe(hwnd);
                 if !exe.is_empty() { self.exe_fracs.insert(exe, f); }
                 self.apply_layout(hmon);
                 self.save_config();
@@ -581,7 +612,12 @@ impl AppState {
 
         if this_owns_focus {
             if let Some(border) = self.border_hwnd {
-                if active_frac >= FRAC_FULLSCREEN {
+                if self.focus.nav_target.is_some() {
+                    // Navigation in progress — hide border until the target window
+                    // confirms focus (on_foreground → apply_layout with nav_target=None).
+                    // Avoids a one-frame flash at the wrong size/position.
+                    win32::hide_border(border);
+                } else if active_frac >= FRAC_FULLSCREEN {
                     // Fullscreen window covers everything — border would be invisible anyway.
                     win32::hide_border(border);
                 } else if let Some(active) = active_wid {
@@ -667,7 +703,7 @@ impl AppState {
             log!("monitor drift (drag): 0x{hwnd:X} mon={src} → mon={dst} (cursor)");
             self.win_monitor.insert(hwnd, dst);
             if let Some(c) = self.carousels.get_mut(&src) { c.remove(WindowId(hwnd)); }
-            let exe = win32::get_window_exe_name(hwnd);
+            let exe = self.cached_exe(hwnd);
             let c = self.carousels.entry(dst).or_insert_with(Carousel::new);
             c.insert_after_active(WindowId(hwnd), &exe);
             if let Some(c) = self.carousels.get_mut(&dst) { c.focus(WindowId(hwnd)); }
@@ -678,6 +714,28 @@ impl AppState {
         }
     }
 
+    /// Re-validate windows that were tracked before they had a title.
+    /// Windows still failing `is_valid_window` after 500ms are untracked.
+    fn validate_pending(&mut self) {
+        if self.pending_validation.is_empty() { return; }
+        const DELAY: Duration = Duration::from_millis(500);
+        let now = std::time::Instant::now();
+        let pending = std::mem::take(&mut self.pending_validation);
+        let mut still_waiting = Vec::new();
+        let mut to_remove = Vec::new();
+        for (hwnd, since) in pending {
+            if now.duration_since(since) < DELAY {
+                still_waiting.push((hwnd, since));
+            } else if self.win_monitor.contains_key(&hwnd) && !win32::is_valid_window(hwnd) {
+                log!("validate_pending: removing no-title window 0x{hwnd:X}");
+                to_remove.push(hwnd);
+            }
+            // else: window became valid (got a title) — nothing to do
+        }
+        self.pending_validation = still_waiting;
+        for hwnd in to_remove { self.on_destroyed(hwnd); }
+    }
+
     /// Poll windows in the `native_fullscreen` set; re-apply layout when any has exited FS.
     fn check_native_fullscreen_exit(&mut self) {
         let candidates: Vec<(u64, isize)> = self.native_fullscreen.iter()
@@ -685,9 +743,7 @@ impl AppState {
             .collect();
         let mut to_relayout: Vec<isize> = Vec::new();
         for (hwnd, hmon) in candidates {
-            let rect = win32::get_window_rect(hwnd);
-            let is_parked = rect.map(|r| r.x < -1000 || r.y < -1000).unwrap_or(true);
-            if is_parked {
+            if win32::is_window_parked(hwnd) {
                 // Window was navigated away from and parked — remove from set silently.
                 // The layout that parked it already ran; no re-layout needed.
                 self.native_fullscreen.remove(&hwnd);
@@ -706,6 +762,7 @@ impl AppState {
         self.try_reload_config();
         self.check_monitor_drift();
         self.check_native_fullscreen_exit();
+        self.validate_pending();
 
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
@@ -826,8 +883,9 @@ impl AppState {
     /// later automatically receive the right frac.
     pub fn apply_saved_fracs(&mut self, saved: &HashMap<String, f32>) {
         self.exe_fracs = saved.clone();
-        for (&hwnd, _) in &self.win_monitor {
-            let exe = win32::get_window_exe_name(hwnd);
+        let hwnds: Vec<u64> = self.win_monitor.keys().copied().collect();
+        for hwnd in hwnds {
+            let exe = self.cached_exe(hwnd);
             if let Some(&frac) = self.exe_fracs.get(&exe) {
                 log!("  restored win_frac 0x{hwnd:X} exe=\"{exe}\" frac={frac:.2}");
                 self.win_frac.insert(hwnd, frac);
@@ -856,7 +914,7 @@ impl AppState {
     /// Look up the saved frac for `hwnd`'s class and apply it if one exists.
     /// Called whenever a new window is first tracked.
     fn apply_class_frac(&mut self, hwnd: u64) {
-        let exe = win32::get_window_exe_name(hwnd);
+        let exe = self.cached_exe(hwnd);
         if let Some(&frac) = self.exe_fracs.get(&exe) {
             self.win_frac.insert(hwnd, frac);
         }
@@ -899,7 +957,7 @@ impl AppState {
         if let Some(c) = self.carousels.get_mut(&src) { c.remove(WindowId(hwnd)); }
         self.apply_layout(src);
 
-        let exe = win32::get_window_exe_name(hwnd);
+        let exe = self.cached_exe(hwnd);
         let c = self.carousels.entry(dst).or_insert_with(Carousel::new);
         c.insert_after_active(WindowId(hwnd), &exe);
         self.win_monitor.insert(hwnd, dst);

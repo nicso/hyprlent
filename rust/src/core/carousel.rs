@@ -108,8 +108,7 @@ impl Carousel {
         self.groups.iter().filter_map(|g| g.active()).collect()
     }
 
-    /// All windows across all groups — for logging and tests.
-    #[allow(dead_code)]
+    /// All windows across all groups — for workspace persistence and logging.
     pub fn all_windows(&self) -> impl Iterator<Item = WindowId> + '_ {
         self.groups.iter().flat_map(|g| g.members.iter().copied())
     }

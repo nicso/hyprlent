@@ -44,38 +44,31 @@ pub fn get_monitor_for_window(raw: u64) -> isize {
     unsafe { MonitorFromWindow(to_hwnd(raw), MONITOR_DEFAULTTONEAREST).0 as isize }
 }
 
+fn query_monitor_info(hmon: isize) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        GetMonitorInfoW(HMONITOR(hmon as *mut _), &mut info as *mut _ as *mut _).as_bool()
+    };
+    if ok { Some(info) } else { None }
+}
+
 /// Full monitor rect including the taskbar area (`rcMonitor`, not `rcWork`).
 /// Used for true fullscreen positioning.
 pub fn get_monitor_rect(hmon: isize) -> Option<Rect> {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe {
-        GetMonitorInfoW(HMONITOR(hmon as *mut _), &mut info as *mut _ as *mut _).as_bool()
-    };
-    if ok {
+    query_monitor_info(hmon).map(|info| {
         let r = info.rcMonitor;
-        Some(Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top))
-    } else {
-        None
-    }
+        Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    })
 }
 
 pub fn get_monitor_work_area(hmon: isize) -> Option<Rect> {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe {
-        GetMonitorInfoW(HMONITOR(hmon as *mut _), &mut info as *mut _ as *mut _).as_bool()
-    };
-    if ok {
+    query_monitor_info(hmon).map(|info| {
         let r = info.rcWork;
-        Some(Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top))
-    } else {
-        None
-    }
+        Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    })
 }
 
 /// Returns `(hmon, work_area)` for every connected monitor.

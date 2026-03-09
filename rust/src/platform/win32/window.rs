@@ -25,6 +25,9 @@ use crate::core::model::Rect;
 
 fn to_hwnd(raw: u64) -> HWND { HWND(raw as usize as *mut _) }
 
+/// X/Y coordinate used to park windows off-screen.
+pub const PARK_COORD: i32 = -32000;
+
 // ─── Foreground lock ──────────────────────────────────────────────────────────
 
 /// Original foreground lock timeout (milliseconds), saved at startup for restoration.
@@ -182,16 +185,22 @@ pub fn get_console_window() -> Option<u64> {
     if h.0.is_null() { None } else { Some(h.0 as u64) }
 }
 
-pub fn is_valid_window(raw: u64) -> bool {
-    let h = to_hwnd(raw);
+/// Shared base checks: visible, not a tool window, not cloaked, not excluded class.
+unsafe fn window_passes_base_checks(h: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(h).as_bool() { return false; }
         if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 { return false; }
         if is_cloaked(h) { return false; }
-        if window_title(h).is_empty() { return false; }
         let class = window_class(h);
-        if EXCLUDED_CLASSES.iter().any(|&c| class == c) { return false; }
-        true
+        !EXCLUDED_CLASSES.iter().any(|&c| class == c)
+    }
+}
+
+pub fn is_valid_window(raw: u64) -> bool {
+    let h = to_hwnd(raw);
+    unsafe {
+        if !window_passes_base_checks(h) { return false; }
+        !window_title(h).is_empty()
     }
 }
 
@@ -199,15 +208,12 @@ pub fn is_valid_window(raw: u64) -> bool {
 /// Same as `is_valid_window` but does NOT require a non-empty title — the
 /// title may not be set yet at the moment EVENT_SYSTEM_FOREGROUND fires.
 pub fn is_manageable_window(raw: u64) -> bool {
-    let h = to_hwnd(raw);
-    unsafe {
-        if !IsWindowVisible(h).as_bool() { return false; }
-        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 { return false; }
-        if is_cloaked(h) { return false; }
-        let class = window_class(h);
-        if EXCLUDED_CLASSES.iter().any(|&c| class == c) { return false; }
-        true
-    }
+    unsafe { window_passes_base_checks(to_hwnd(raw)) }
+}
+
+/// Returns true if `raw` appears to be parked off-screen at `PARK_COORD`.
+pub fn is_window_parked(raw: u64) -> bool {
+    get_window_rect(raw).map(|r| r.x < -1000 || r.y < -1000).unwrap_or(false)
 }
 
 pub fn get_foreground_window() -> Option<u64> {
@@ -366,7 +372,7 @@ pub fn park_window(raw: u64) {
         if GetWindowRect(h, &mut r).is_ok() {
             let _ = SetWindowPos(
                 h, None,
-                -32000, -32000,
+                PARK_COORD, PARK_COORD,
                 r.right - r.left, r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );

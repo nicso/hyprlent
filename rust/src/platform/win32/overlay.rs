@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect,
     IDC_ARROW, LoadCursorW, LWA_COLORKEY, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos,
+    SetCursor, SetLayeredWindowAttributes, SetWindowPos,
     ShowWindow, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -25,6 +25,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::core::model::Rect;
 
 fn to_hwnd(raw: u64) -> HWND { HWND(raw as usize as *mut _) }
+
+/// Draw a rectangular border frame using four `FillRect` calls (top/bottom/left/right).
+unsafe fn fill_frame_rects(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    w: i32, h: i32, bw: i32,
+    brush: HBRUSH,
+) {
+    unsafe {
+        FillRect(hdc, &WINRECT { left: 0,    top: 0,    right: w,   bottom: bw   }, brush);
+        FillRect(hdc, &WINRECT { left: 0,    top: h-bw, right: w,   bottom: h    }, brush);
+        FillRect(hdc, &WINRECT { left: 0,    top: bw,   right: bw,  bottom: h-bw }, brush);
+        FillRect(hdc, &WINRECT { left: w-bw, top: bw,   right: w,   bottom: h-bw }, brush);
+    }
+}
 
 // ─── Runtime-configurable display values ─────────────────────────────────────
 // Updated by apply_display_config(); read on every WM_PAINT.
@@ -147,10 +161,7 @@ unsafe extern "system" fn border_wnd_proc(
             let radius = DISP_BORDER_RADIUS.load(Ordering::Relaxed);
             let bb: HBRUSH = CreateSolidBrush(COLORREF(color));
             if radius <= 0 {
-                FillRect(hdc, &WINRECT { left: 0,    top: 0,    right: w,   bottom: bw  }, bb);
-                FillRect(hdc, &WINRECT { left: 0,    top: h-bw, right: w,   bottom: h   }, bb);
-                FillRect(hdc, &WINRECT { left: 0,    top: bw,   right: bw,  bottom: h-bw}, bb);
-                FillRect(hdc, &WINRECT { left: w-bw, top: bw,   right: w,   bottom: h-bw}, bb);
+                fill_frame_rects(hdc, w, h, bw, bb);
             } else {
                 let r2 = radius * 2;
                 let inner_r = (radius - bw).max(0) * 2;
@@ -258,12 +269,16 @@ unsafe extern "system" fn strip_wnd_proc(
             let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
             LRESULT(1)
         },
-        WM_LBUTTONDOWN => unsafe {
+        WM_LBUTTONDOWN => {
             let target = STRIP_TARGET.get()
                 .and_then(|m| m.lock().ok())
                 .and_then(|g| g.get(&(hwnd.0 as u64)).copied());
             if let Some(managed) = target {
-                let _ = SetForegroundWindow(to_hwnd(managed));
+                if let Some(app) = crate::platform::app_state::APP.get() {
+                    if let Ok(mut s) = app.lock() {
+                        s.click_focus(managed);
+                    }
+                }
             }
             LRESULT(0)
         },
@@ -292,10 +307,7 @@ unsafe extern "system" fn strip_wnd_proc(
             let bw = DISP_STRIP_BORDER_W.load(Ordering::Relaxed);
             if bw > 0 {
                 let bb: HBRUSH = CreateSolidBrush(COLORREF(DISP_STRIP_BORDER_COLOR.load(Ordering::Relaxed)));
-                FillRect(hdc, &WINRECT { left: 0,    top: 0,    right: w,   bottom: bw  }, bb);
-                FillRect(hdc, &WINRECT { left: 0,    top: h-bw, right: w,   bottom: h   }, bb);
-                FillRect(hdc, &WINRECT { left: 0,    top: bw,   right: bw,  bottom: h-bw}, bb);
-                FillRect(hdc, &WINRECT { left: w-bw, top: bw,   right: w,   bottom: h-bw}, bb);
+                fill_frame_rects(hdc, w, h, bw, bb);
                 let _ = DeleteObject(HGDIOBJ(bb.0));
             }
 
