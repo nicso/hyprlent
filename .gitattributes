@@ -1,0 +1,16 @@
+# Normalize all text files to LF in the repo, checkout as-is on all platforms.
+* text=auto eol=lf
+
+# Force LF for source files regardless of OS.
+*.rs    text eol=lf
+*.toml  text eol=lf
+*.md    text eol=lf
+*.ahk   text eol=lf
+*.json  text eol=lf
+*.txt   text eol=lf
+
+# Binaries — no conversion.
+*.exe   binary
+*.dll   binary
+*.png   binary
+*.ico   binary
