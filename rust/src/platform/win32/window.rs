@@ -211,6 +211,20 @@ pub fn is_manageable_window(raw: u64) -> bool {
     unsafe { window_passes_base_checks(to_hwnd(raw)) }
 }
 
+/// Returns a short string describing why a window fails `is_manageable_window`.
+/// Returns `"ok"` if all checks pass.
+pub fn manageable_reject_reason(raw: u64) -> &'static str {
+    let h = to_hwnd(raw);
+    unsafe {
+        if !IsWindowVisible(h).as_bool() { return "invisible"; }
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 { return "toolwindow"; }
+        if is_cloaked(h) { return "cloaked"; }
+        let class = window_class(h);
+        if EXCLUDED_CLASSES.iter().any(|&c| class == c) { return "excluded-class"; }
+        "ok"
+    }
+}
+
 /// Returns true if `raw` appears to be parked off-screen at `PARK_COORD`.
 pub fn is_window_parked(raw: u64) -> bool {
     get_window_rect(raw).map(|r| r.x < -1000 || r.y < -1000).unwrap_or(false)

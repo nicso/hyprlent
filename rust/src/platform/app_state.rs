@@ -60,8 +60,13 @@ pub struct AppState {
     /// Cached exe stem per HWND — avoids repeated OpenProcess/QueryFullProcessImageName.
     exe_cache:         HashMap<u64, String>,
     /// Windows tracked without a title yet (EVENT_SYSTEM_FOREGROUND fired before title was set).
-    /// Re-validated after PENDING_VALIDATION_DELAY; removed if still invalid.
+    /// Re-validated after 500ms; removed if still invalid.
     pending_validation: Vec<(u64, std::time::Instant)>,
+    /// Windows rejected at EVENT_SYSTEM_FOREGROUND for a transient reason (invisible/cloaked).
+    /// on_foreground() is retried in tick() until manageable or 3s timeout.
+    pending_candidates: Vec<(u64, std::time::Instant)>,
+    /// Set on wake/display change. check_monitor_drift is suppressed until this expires.
+    suppress_drift_until: Option<std::time::Instant>,
 }
 
 impl AppState {
@@ -91,6 +96,8 @@ impl AppState {
             vp_starts: HashMap::new(),
             exe_cache: HashMap::new(),
             pending_validation: Vec::new(),
+            pending_candidates: Vec::new(),
+            suppress_drift_until: None,
         }
     }
 
@@ -176,9 +183,23 @@ impl AppState {
         // window actively taking focus is almost certainly a real app window.
         // Known windows: full validity check (invisible/cloaked windows stop being managed).
         if self.win_monitor.contains_key(&hwnd) {
-            if !win32::is_valid_window(hwnd) { return; }
+            if !win32::is_valid_window(hwnd) {
+                log!("on_foreground: known 0x{hwnd:X} failed is_valid_window — untracking");
+                self.on_destroyed(hwnd);
+                return;
+            }
         } else {
-            if !win32::is_manageable_window(hwnd) { return; }
+            if !win32::is_manageable_window(hwnd) {
+                let class  = win32::get_window_class_raw(hwnd);
+                let title  = win32::get_window_title_raw(hwnd);
+                let exe    = win32::get_window_exe_name(hwnd);
+                let reason = win32::manageable_reject_reason(hwnd);
+                log!("on_foreground: SKIP 0x{hwnd:X} exe=\"{exe}\" class=\"{class}\" \"{title}\" ({reason})");
+                if matches!(reason, "invisible" | "cloaked") {
+                    self.pending_candidates.push((hwnd, std::time::Instant::now()));
+                }
+                return;
+            }
         }
         let hmon = win32::get_monitor_for_window(hwnd);
 
@@ -193,7 +214,9 @@ impl AppState {
             }
             log!("on_foreground NEW  0x{hwnd:X} mon={hmon} class=\"{class}\" \"{title}\"");
             if let Some(r) = win32::get_window_rect(hwnd) {
-                self.original_rects.entry(hwnd).or_insert(r);
+                if !win32::is_window_parked(hwnd) {
+                    self.original_rects.entry(hwnd).or_insert(r);
+                }
             }
             let exe = self.cached_exe(hwnd);
             let c = self.carousels.entry(hmon).or_insert_with(Carousel::new);
@@ -246,7 +269,9 @@ impl AppState {
         if already_active {
             log!("on_foreground SAME 0x{hwnd:X}");
             if let Some(border) = self.border_hwnd {
-                if let Some(rect) = win32::get_window_rect(hwnd) {
+                if self.native_fullscreen.contains(&hwnd) {
+                    win32::hide_border(border);
+                } else if let Some(rect) = win32::get_window_rect(hwnd) {
                     win32::show_border(border, rect);
                 }
             }
@@ -273,6 +298,37 @@ impl AppState {
             }
             self.apply_layout(hmon);
         }
+    }
+
+    /// Called on WM_POWERBROADCAST (resume) or WM_DISPLAYCHANGE.
+    /// Re-maps every tracked window to its actual current monitor and re-applies all layouts.
+    pub fn on_display_change(&mut self) {
+        log!("on_display_change: resyncing window→monitor mapping");
+        let hwnds: Vec<u64> = self.win_monitor.keys().copied().collect();
+        let mut dirty: std::collections::HashSet<isize> = Default::default();
+
+        for hwnd in hwnds {
+            if win32::is_window_parked(hwnd) { continue; }
+            let Some(&stored) = self.win_monitor.get(&hwnd) else { continue };
+            let actual = win32::get_monitor_for_window(hwnd);
+            if actual == stored { continue; }
+            log!("  0x{hwnd:X} drifted {stored}→{actual}");
+            self.win_monitor.insert(hwnd, actual);
+            if let Some(c) = self.carousels.get_mut(&stored) { c.remove(WindowId(hwnd)); }
+            let exe = self.cached_exe(hwnd);
+            self.carousels.entry(actual).or_insert_with(Carousel::new)
+                .append(WindowId(hwnd), &exe);
+            dirty.insert(stored);
+            dirty.insert(actual);
+        }
+
+        // Suppress drag-based drift detection for 10s — monitors may still be
+        // settling (HMONITOR handles can change multiple times on wake).
+        self.suppress_drift_until = Some(
+            std::time::Instant::now() + Duration::from_secs(10)
+        );
+        self.apply_all_layouts_immediate();
+        log!("on_display_change: done ({} monitors affected)", dirty.len());
     }
 
     /// Focus `hwnd` via a strip click — updates the carousel, sets nav state,
@@ -515,8 +571,10 @@ impl AppState {
         // Native fullscreen guard: if the active window is covering the full monitor
         // via its own mechanism (browser F11, game, media player), step aside entirely.
         // We hide overlays and return without touching the window.
+        // Also triggers if the window is in the native_fullscreen set even if its rect
+        // doesn't currently match (mid-transition when restoring from minimize on alt-tab).
         if let Some(active) = active_wid {
-            if self.is_native_fullscreen(active.0, hmon) {
+            if self.native_fullscreen.contains(&active.0) || self.is_native_fullscreen(active.0, hmon) {
                 if self.native_fullscreen.insert(active.0) {
                     log!("  native fullscreen start 0x{:X} \"{}\"",
                          active.0, win32::get_window_title_raw(active.0));
@@ -681,6 +739,9 @@ impl AppState {
     fn check_monitor_drift(&mut self) {
         if win32::is_left_button_down() { return; }
         if self.focus.nav_target.is_some() { return; }
+        if self.suppress_drift_until.map(|t| t > std::time::Instant::now()).unwrap_or(false) {
+            return;
+        }
 
         // Use cursor position as the destination monitor — it's where the user
         // dropped the window, and is reliable regardless of window size / overlap.
@@ -711,6 +772,29 @@ impl AppState {
             self.apply_layout(dst);
             self.focus.begin_nav(hwnd, None);
             win32::set_foreground_window(hwnd);
+        }
+    }
+
+    /// Retry on_foreground for windows that were invisible/cloaked when first seen.
+    fn retry_candidates(&mut self) {
+        if self.pending_candidates.is_empty() { return; }
+        const RETRY_AFTER: Duration = Duration::from_millis(300);
+        const MAX_AGE:     Duration = Duration::from_secs(3);
+        let now = std::time::Instant::now();
+        let candidates = std::mem::take(&mut self.pending_candidates);
+        for (hwnd, since) in candidates {
+            let age = now.duration_since(since);
+            if age < RETRY_AFTER {
+                self.pending_candidates.push((hwnd, since)); // not yet
+            } else if age < MAX_AGE && !self.win_monitor.contains_key(&hwnd) {
+                if win32::is_manageable_window(hwnd) {
+                    log!("retry_candidates: 0x{hwnd:X} now manageable");
+                    self.on_foreground(hwnd);
+                } else {
+                    self.pending_candidates.push((hwnd, since)); // keep retrying
+                }
+            }
+            // else: already tracked or timed out — discard
         }
     }
 
@@ -763,6 +847,7 @@ impl AppState {
         self.check_monitor_drift();
         self.check_native_fullscreen_exit();
         self.validate_pending();
+        self.retry_candidates();
 
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
@@ -875,6 +960,9 @@ impl AppState {
             }
         }
         crate::config::save(&self.config_path, &self.config, &tc_by_key, &frac_by_exe, &workspace);
+        // Refresh mtime so try_reload_config doesn't detect our own write as a change.
+        self.config_mtime = std::fs::metadata(&self.config_path)
+            .and_then(|m| m.modified()).ok();
         log!("config saved → {}", self.config_path.display());
     }
 

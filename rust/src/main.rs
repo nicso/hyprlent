@@ -163,6 +163,7 @@ fn main() {
     // the same Win+key combination.
     let kb_hook = win32::setup_keyboard_hook();
     let hooks = win32::setup_hooks();
+    win32::create_msg_window(); // receive WM_POWERBROADCAST / WM_DISPLAYCHANGE
 
     log!("=== Démarré — raccourcis actifs ===");
     log!("  Win+Shift+[R/I]        — naviguer gauche / droite");
@@ -228,6 +229,10 @@ fn main() {
         let Some(app) = APP.get() else { return };
         let Ok(mut s) = app.lock() else { return };
         s.tick();
+    }, || {  // display/power change
+        let Some(app) = APP.get() else { return };
+        let Ok(mut s) = app.lock() else { return };
+        s.on_display_change();
     });
 
     // Restore all windows to their original position/size before we exit

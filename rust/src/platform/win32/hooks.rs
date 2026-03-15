@@ -1,16 +1,17 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW,
-    KillTimer, PostThreadMessageW, SetTimer, SetWindowsHookExW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
+    KillTimer, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx,
-    HHOOK, KBDLLHOOKSTRUCT, MSG,
-    WH_KEYBOARD_LL,
+    HHOOK, KBDLLHOOKSTRUCT, MSG, WNDCLASSEXW,
+    WH_KEYBOARD_LL, WS_EX_NOACTIVATE, WS_OVERLAPPED,
 };
 
 // ─── Raw Win32 constants ──────────────────────────────────────────────────────
@@ -199,11 +200,78 @@ pub fn setup_ctrl_handler() {
     unsafe { let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true); }
 }
 
+// ─── Hidden message-only window (WM_POWERBROADCAST / WM_DISPLAYCHANGE) ────────
+
+const WM_POWERBROADCAST: u32       = 0x0218;
+const WM_DISPLAYCHANGE: u32        = 0x007E;
+const PBT_APMRESUMEAUTOMATIC: u32  = 0x0012;
+const PBT_APMRESUMESUSPEND:   u32  = 0x0007;
+/// Thread message posted to the main loop when a display/power change is detected.
+/// Handled in `message_loop` where the APP mutex is never held.
+pub const WM_HYPRLENT_DISPLAY_CHANGE: u32 = 0x8001; // WM_APP range
+
+static MSG_CLASS: &[u16] = &[
+    b'h' as u16, b'y' as u16, b'p' as u16, b'r' as u16, b'l' as u16,
+    b'e' as u16, b'n' as u16, b't' as u16, b'_' as u16, b'm' as u16,
+    b's' as u16, b'g' as u16, 0,
+];
+
+unsafe extern "system" fn msg_wnd_proc(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_POWERBROADCAST => unsafe {
+            let evt = wparam.0 as u32;
+            if evt == PBT_APMRESUMEAUTOMATIC || evt == PBT_APMRESUMESUSPEND {
+                tracing::info!("WM_POWERBROADCAST resume (0x{evt:X}) — posting display change");
+                // Post to the message loop — never lock APP from a wndproc to avoid deadlock.
+                let _ = PostThreadMessageW(GetCurrentThreadId(),
+                    WM_HYPRLENT_DISPLAY_CHANGE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(1)
+        },
+        WM_DISPLAYCHANGE => unsafe {
+            tracing::info!("WM_DISPLAYCHANGE — posting display change");
+            let _ = PostThreadMessageW(GetCurrentThreadId(),
+                WM_HYPRLENT_DISPLAY_CHANGE, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Create a message-only window to receive power/display change notifications.
+/// Must be called on the message-loop thread.
+pub fn create_msg_window() {
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(msg_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: windows::core::PCWSTR(MSG_CLASS.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        // Must NOT use HWND_MESSAGE — broadcast messages (WM_POWERBROADCAST,
+        // WM_DISPLAYCHANGE) are not delivered to message-only windows.
+        let _ = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            windows::core::PCWSTR(MSG_CLASS.as_ptr()),
+            windows::core::PCWSTR::null(),
+            WS_OVERLAPPED,
+            0, 0, 0, 0,
+            None, None, hinstance, None,
+        );
+    }
+}
+
 // ─── Message loop ─────────────────────────────────────────────────────────────
 
 pub fn message_loop(
-    mut on_hotkey: impl FnMut(i32),
-    mut on_tick:   impl FnMut(), // ~60fps tick
+    mut on_hotkey:         impl FnMut(i32),
+    mut on_tick:           impl FnMut(), // ~60fps tick
+    mut on_display_change: impl FnMut(),
 ) {
     unsafe {
         let tick_timer = SetTimer(None, 0, 16, None); // ~60fps
@@ -215,6 +283,8 @@ pub fn message_loop(
                 on_hotkey(msg.wParam.0 as i32);
             } else if msg.message == WM_TIMER && msg.wParam.0 == tick_timer {
                 on_tick();
+            } else if msg.message == WM_HYPRLENT_DISPLAY_CHANGE {
+                on_display_change();
             } else {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
