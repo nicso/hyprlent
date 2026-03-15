@@ -752,6 +752,10 @@ impl AppState {
                 // Skip parked windows (x < -1000): their position is meaningless.
                 let rect = win32::get_window_rect(hwnd)?;
                 if rect.x < -1000 || rect.y < -1000 { return None; }
+                // Skip if the stored HMONITOR handle is stale (no work area) —
+                // this happens briefly on wake before WM_DISPLAYCHANGE fires.
+                // on_display_change() will remap these via get_monitor_for_window.
+                if win32::get_monitor_work_area(stored).is_none() { return None; }
                 // A window is considered dragged if it left its stored monitor.
                 let actual = win32::get_monitor_for_window(hwnd);
                 if actual != stored { Some((hwnd, stored)) } else { None }
@@ -820,6 +824,19 @@ impl AppState {
         for hwnd in to_remove { self.on_destroyed(hwnd); }
     }
 
+    /// Poll each monitor's active window; trigger apply_layout if it just entered native FS.
+    /// Handles F11 / app-driven fullscreen where no focus-change event fires.
+    fn check_native_fullscreen_entry(&mut self) {
+        let actives: Vec<(isize, u64)> = self.carousels.iter()
+            .filter_map(|(&hmon, c)| c.active().map(|wid| (hmon, wid.0)))
+            .collect();
+        for (hmon, hwnd) in actives {
+            if !self.native_fullscreen.contains(&hwnd) && self.is_native_fullscreen(hwnd, hmon) {
+                self.apply_layout(hmon);
+            }
+        }
+    }
+
     /// Poll windows in the `native_fullscreen` set; re-apply layout when any has exited FS.
     fn check_native_fullscreen_exit(&mut self) {
         let candidates: Vec<(u64, isize)> = self.native_fullscreen.iter()
@@ -845,6 +862,7 @@ impl AppState {
     pub fn tick(&mut self) {
         self.try_reload_config();
         self.check_monitor_drift();
+        self.check_native_fullscreen_entry();
         self.check_native_fullscreen_exit();
         self.validate_pending();
         self.retry_candidates();
