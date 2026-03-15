@@ -42,6 +42,36 @@ unsafe fn fill_frame_rects(
     }
 }
 
+// ─── DIB cache ────────────────────────────────────────────────────────────────
+// One persistent memory DC + bitmap reused across frames; only recreated when
+// the border window is resized.  Avoids a ~8 MB allocation on every WM_PAINT.
+
+struct CachedDib {
+    hdc_mem: isize, // raw HDC
+    hbm:     isize, // raw HBITMAP (selected into hdc_mem)
+    old_obj: isize, // previous HGDIOBJ (to restore on drop)
+    bits:    *mut u32,
+    w: i32,
+    h: i32,
+}
+// SAFETY: only accessed from the single message-loop thread.
+unsafe impl Send for CachedDib {}
+unsafe impl Sync for CachedDib {}
+
+static BORDER_DIB: std::sync::Mutex<Option<CachedDib>> = std::sync::Mutex::new(None);
+
+/// Drop the cached DIB (called on program exit or when the border window is destroyed).
+pub fn drop_border_dib_cache() {
+    if let Ok(mut g) = BORDER_DIB.lock() {
+        if let Some(c) = g.take() { unsafe {
+            use windows::Win32::Graphics::Gdi::{SelectObject, DeleteObject, DeleteDC, HDC, HGDIOBJ, HBITMAP};
+            SelectObject(HDC(c.hdc_mem as *mut _), HGDIOBJ(c.old_obj as *mut _));
+            let _ = DeleteObject(HGDIOBJ(c.hbm as *mut _));
+            let _ = DeleteDC(HDC(c.hdc_mem as *mut _));
+        }}
+    }
+}
+
 /// Draw a gradient border frame using a 32bpp DIB.
 ///
 /// `c1`, `c2` are COLORREF values (0x00BBGGRR).
@@ -55,8 +85,12 @@ unsafe fn draw_gradient_border(
         if bw <= 0 || w <= 0 || h <= 0 { return; }
         let bw = bw.min(w / 2).min(h / 2).max(1);
 
+        // Effective angle = static config angle + animated offset.
+        let anim = f32::from_bits(DISP_BORDER_GRADIENT_ANIM.load(Ordering::Relaxed));
+        let effective_angle = angle_deg as f32 + anim;
+
         // Gradient direction unit vector.
-        let angle_rad = (angle_deg as f32).to_radians();
+        let angle_rad = effective_angle.to_radians();
         let dx = angle_rad.cos();
         let dy = angle_rad.sin();
 
@@ -102,37 +136,62 @@ unsafe fn draw_gradient_border(
             r << 16 | g << 8 | b
         };
 
-        // Create a memory DC and top-down 32bpp DIB.
-        let hdc_mem = CreateCompatibleDC(hdc);
-        if hdc_mem.0.is_null() { return; }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize:          std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth:         w,
-                biHeight:        -h,  // negative = top-down
-                biPlanes:        1,
-                biBitCount:      32,
-                biCompression:   0,   // BI_RGB
-                biSizeImage:     0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed:       0,
-                biClrImportant:  0,
-            },
-            bmiColors: [Default::default()],
+        // Acquire (or create) the cached memory DC + DIB.
+        let mut cache_guard = match BORDER_DIB.lock() {
+            Ok(g) => g,
+            Err(_) => return,
         };
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbm = match CreateDIBSection(
-            hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr,
-            HANDLE(std::ptr::null_mut()), 0,
-        ) {
-            Ok(h) if !h.is_invalid() => h,
-            _ => { let _ = DeleteDC(hdc_mem); return; }
-        };
-        let old = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
 
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (w * h) as usize);
+        let needs_new = cache_guard.as_ref()
+            .map(|c| c.w != w || c.h != h)
+            .unwrap_or(true);
+
+        if needs_new {
+            // Release the old DIB if dimensions changed.
+            if let Some(ref c) = *cache_guard {
+                SelectObject(HDC(c.hdc_mem as *mut _), HGDIOBJ(c.old_obj as *mut _));
+                let _ = DeleteObject(HGDIOBJ(c.hbm as *mut _));
+                let _ = DeleteDC(HDC(c.hdc_mem as *mut _));
+            }
+            let hdc_mem = CreateCompatibleDC(hdc);
+            if hdc_mem.0.is_null() { return; }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize:          std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth:         w,
+                    biHeight:        -h,
+                    biPlanes:        1,
+                    biBitCount:      32,
+                    biCompression:   0,
+                    biSizeImage:     0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed:       0,
+                    biClrImportant:  0,
+                },
+                bmiColors: [Default::default()],
+            };
+            let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbm = match CreateDIBSection(
+                hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr,
+                HANDLE(std::ptr::null_mut()), 0,
+            ) {
+                Ok(h) if !h.is_invalid() => h,
+                _ => { let _ = DeleteDC(hdc_mem); return; }
+            };
+            let old = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
+            *cache_guard = Some(CachedDib {
+                hdc_mem: hdc_mem.0 as isize,
+                hbm:     hbm.0 as isize,
+                old_obj: old.0 as isize,
+                bits:    bits_ptr as *mut u32,
+                w, h,
+            });
+        }
+
+        let c = cache_guard.as_ref().unwrap();
+        let hdc_mem = HDC(c.hdc_mem as *mut _);
+        let pixels = std::slice::from_raw_parts_mut(c.bits, (w * h) as usize);
 
         // Fill the four border bands with gradient; interior rows with key.
         for y in 0..bw {
@@ -168,20 +227,20 @@ unsafe fn draw_gradient_border(
         }
 
         let _ = BitBlt(hdc, 0, 0, w, h, hdc_mem, 0, 0, SRCCOPY);
-        SelectObject(hdc_mem, old);
-        let _ = DeleteObject(HGDIOBJ(hbm.0));
-        let _ = DeleteDC(hdc_mem);
+        // DIB stays alive in BORDER_DIB cache — no cleanup needed here.
     }
 }
 
 // ─── Runtime-configurable display values ─────────────────────────────────────
 // Updated by apply_display_config(); read on every WM_PAINT.
 
-static DISP_BORDER_COLOR:            AtomicU32 = AtomicU32::new(0x0000CCFF);
-static DISP_BORDER_COLOR2:           AtomicU32 = AtomicU32::new(0x0000CCFF);
+static DISP_BORDER_COLOR:             AtomicU32 = AtomicU32::new(0x0000CCFF);
+static DISP_BORDER_COLOR2:            AtomicU32 = AtomicU32::new(0x0000CCFF);
 static DISP_BORDER_GRADIENT_ANGLE:    AtomicI32 = AtomicI32::new(0);
-static DISP_BORDER_GRADIENT_MIDPOINT: AtomicU32 = AtomicU32::new(0x3F000000); // f32::to_bits(0.5)
-static DISP_BORDER_W:                AtomicI32 = AtomicI32::new(3);
+static DISP_BORDER_GRADIENT_MIDPOINT: AtomicU32 = AtomicU32::new(0x3F000000); // 0.5f32
+static DISP_BORDER_GRADIENT_SPEED:    AtomicU32 = AtomicU32::new(0);          // 0.0f32 deg/s
+static DISP_BORDER_GRADIENT_ANIM:     AtomicU32 = AtomicU32::new(0);          // 0.0f32 current °
+static DISP_BORDER_W:                 AtomicI32 = AtomicI32::new(3);
 static DISP_STRIP_BORDER_COLOR: AtomicU32 = AtomicU32::new(0x00FFCC00);
 static DISP_STRIP_BORDER_W:     AtomicI32 = AtomicI32::new(1);
 static DISP_STRIP_BG:           AtomicU32 = AtomicU32::new(0x00282828);
@@ -198,7 +257,12 @@ pub fn apply_display_config(cfg: &crate::config::Config) {
     DISP_BORDER_COLOR      .store(cfg.border_color.as_bgr(),          Ordering::Relaxed);
     DISP_BORDER_COLOR2     .store(cfg.border_color2.as_bgr(),         Ordering::Relaxed);
     DISP_BORDER_GRADIENT_ANGLE   .store(cfg.border_gradient_angle,                Ordering::Relaxed);
-    DISP_BORDER_GRADIENT_MIDPOINT.store(cfg.border_gradient_midpoint.to_bits(),   Ordering::Relaxed);
+    DISP_BORDER_GRADIENT_MIDPOINT.store(cfg.border_gradient_midpoint.to_bits(), Ordering::Relaxed);
+    let speed = cfg.border_gradient_speed;
+    DISP_BORDER_GRADIENT_SPEED.store(speed.to_bits(), Ordering::Relaxed);
+    // Reset animated angle when speed is disabled so the border snaps back to the
+    // configured static angle.
+    if speed == 0.0 { DISP_BORDER_GRADIENT_ANIM.store(0f32.to_bits(), Ordering::Relaxed); }
     DISP_BORDER_W          .store(cfg.border_width,                Ordering::Relaxed);
     DISP_STRIP_BORDER_COLOR.store(cfg.strip_border_color.as_bgr(), Ordering::Relaxed);
     DISP_STRIP_BORDER_W    .store(cfg.strip_border_width,          Ordering::Relaxed);
@@ -271,7 +335,7 @@ pub fn show_border(raw: u64, rect: Rect) {
             rect.x, rect.y, rect.width, rect.height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let _ = InvalidateRect(h, None, true);
+        let _ = InvalidateRect(h, None, false);
     }
 }
 
@@ -280,7 +344,19 @@ pub fn hide_border(raw: u64) {
 }
 
 pub fn invalidate_border(raw: u64) {
-    unsafe { let _ = InvalidateRect(to_hwnd(raw), None, true); }
+    // bErase=false: suppress WM_ERASEBKGND — WM_PAINT redraws everything anyway.
+    unsafe { let _ = InvalidateRect(to_hwnd(raw), None, false); }
+}
+
+/// Advance the gradient animation by one tick (~16 ms at 60 fps).
+/// Returns `true` if the border needs to be repainted this frame.
+pub fn tick_gradient_animation() -> bool {
+    let speed = f32::from_bits(DISP_BORDER_GRADIENT_SPEED.load(Ordering::Relaxed));
+    if speed == 0.0 { return false; }
+    let current = f32::from_bits(DISP_BORDER_GRADIENT_ANIM.load(Ordering::Relaxed));
+    let next = (current + speed / 60.0).rem_euclid(360.0);
+    DISP_BORDER_GRADIENT_ANIM.store(next.to_bits(), Ordering::Relaxed);
+    true
 }
 
 unsafe extern "system" fn border_wnd_proc(
@@ -297,20 +373,22 @@ unsafe extern "system" fn border_wnd_proc(
             let h = rc.bottom;
             let bw = DISP_BORDER_W.load(Ordering::Relaxed);
 
-            let key_brush: HBRUSH = CreateSolidBrush(COLORREF(BORDER_KEY));
-            FillRect(hdc, &rc, key_brush);
-            let _ = DeleteObject(HGDIOBJ(key_brush.0));
-
             let c1     = DISP_BORDER_COLOR.load(Ordering::Relaxed);
             let c2     = DISP_BORDER_COLOR2.load(Ordering::Relaxed);
             let radius = DISP_BORDER_RADIUS.load(Ordering::Relaxed);
             let angle  = DISP_BORDER_GRADIENT_ANGLE.load(Ordering::Relaxed);
 
             if c1 != c2 {
-                // Gradient path: render via DIB then BitBlt.
+                // Gradient path: the DIB already fills the entire window
+                // (interior = BORDER_KEY, frame = gradient) in a single BitBlt.
+                // No initial FillRect needed — avoids a transparent flash between
+                // the clear and the draw that DWM could snapshot.
                 draw_gradient_border(hdc, w, h, bw, radius, c1, c2, angle);
             } else {
-                // Solid path (existing behaviour).
+                // Solid path: fill entire window with key first, then draw frame.
+                let key_brush: HBRUSH = CreateSolidBrush(COLORREF(BORDER_KEY));
+                FillRect(hdc, &rc, key_brush);
+                let _ = DeleteObject(HGDIOBJ(key_brush.0));
                 let bb: HBRUSH = CreateSolidBrush(COLORREF(c1));
                 if radius <= 0 {
                     fill_frame_rects(hdc, w, h, bw, bb);
@@ -402,7 +480,7 @@ pub fn show_strip(raw: u64, rect: Rect, title: &str, managed: u64, alt: bool) {
             rect.x, rect.y, rect.width, rect.height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let _ = InvalidateRect(h, None, true);
+        let _ = InvalidateRect(h, None, false);
     }
 }
 

@@ -53,6 +53,10 @@ pub struct AppState {
     /// Windows currently in native fullscreen (app-driven, not hyprlent's own fullscreen).
     /// Used to avoid interfering with e.g. YouTube F11, game fullscreen.
     native_fullscreen: std::collections::HashSet<u64>,
+    /// Windows that hyprlent has positioned at least once this session.
+    /// Native-fullscreen detection is suppressed until a window appears here —
+    /// avoids false positives at startup when the app hasn't moved the windows yet.
+    positioned: std::collections::HashSet<u64>,
     /// Last-known mtime of the config file — used for hot reload.
     config_mtime:      Option<std::time::SystemTime>,
     /// Instant of the last mtime check — we only poll once per second.
@@ -87,6 +91,7 @@ impl AppState {
             strips:         HashMap::new(),
             original_rects: HashMap::new(),
             native_fullscreen: std::collections::HashSet::new(),
+            positioned:        std::collections::HashSet::new(),
             config_mtime: std::fs::metadata(&config_path)
                 .and_then(|m| m.modified()).ok(),
             reload_last_check: std::time::Instant::now(),
@@ -115,9 +120,18 @@ impl AppState {
         if self.win_frac.get(&hwnd).copied().unwrap_or(0.0) >= FRAC_FULLSCREEN {
             return false; // hyprlent's own fullscreen — not "native"
         }
-        let Some(win_rect) = win32::get_window_rect(hwnd) else { return false };
-        let Some(mon_rect) = win32::get_monitor_rect(hmon) else { return false };
-        win_rect == mon_rect
+        let Some(win_rect)  = win32::get_window_rect(hwnd)       else { return false };
+        let Some(mon_rect)  = win32::get_monitor_rect(hmon)       else { return false };
+        if win_rect != mon_rect { return false; }
+        // Window covers the full monitor rect.
+        // On monitors WITH a taskbar, work_area < mon_rect, so hyprlent can never tile
+        // a window to mon_rect → the rect match alone is sufficient.
+        // On monitors WITHOUT a taskbar (work_area == mon_rect), hyprlent CAN tile a
+        // window to fill the entire monitor.  Require WS_EX_TOPMOST as a tiebreaker:
+        // native-fullscreen apps set it, hyprlent's tiling never does.
+        let Some(work_rect) = win32::get_monitor_work_area(hmon)  else { return true };
+        if work_rect != mon_rect { return true; } // taskbar present — rect match is enough
+        win32::is_window_topmost(hwnd)
     }
 
     /// Returns true if `hwnd`'s executable is in the user's exclusion list.
@@ -574,7 +588,8 @@ impl AppState {
         // Also triggers if the window is in the native_fullscreen set even if its rect
         // doesn't currently match (mid-transition when restoring from minimize on alt-tab).
         if let Some(active) = active_wid {
-            if self.native_fullscreen.contains(&active.0) || self.is_native_fullscreen(active.0, hmon) {
+            if self.native_fullscreen.contains(&active.0)
+                || (self.positioned.contains(&active.0) && self.is_native_fullscreen(active.0, hmon)) {
                 if self.native_fullscreen.insert(active.0) {
                     log!("  native fullscreen start 0x{:X} \"{}\"",
                          active.0, win32::get_window_title_raw(active.0));
@@ -602,6 +617,7 @@ impl AppState {
                              wid.0, win32::get_window_title_raw(wid.0),
                              full_rect.x, full_rect.y, full_rect.width, full_rect.height);
                         win32::make_window_fullscreen(wid.0, full_rect);
+                        self.positioned.insert(wid.0);
                     }
                     continue;
                 }
@@ -625,6 +641,7 @@ impl AppState {
                 // Strip: clear any animation, park the real window off-screen.
                 self.animation.clear(wid.0);
                 win32::park_window(wid.0);
+                self.positioned.insert(wid.0);
                 // Don't show strip overlays when the active window is fullscreen.
                 if active_frac >= FRAC_FULLSCREEN { continue; }
                 let title = win32::get_window_title_raw(wid.0);
@@ -647,6 +664,7 @@ impl AppState {
         }
         // Commit all snapped tile positions atomically — no per-window flicker.
         win32::apply_window_positions(&snap_batch);
+        for &(raw, _) in &snap_batch { self.positioned.insert(raw); }
 
         // Hide unused strips from this monitor's pool.
         if let Some(pool) = self.strips.get(&hmon) {
@@ -836,7 +854,9 @@ impl AppState {
             .filter_map(|(&hmon, c)| c.active().map(|wid| (hmon, wid.0)))
             .collect();
         for (hmon, hwnd) in actives {
-            if !self.native_fullscreen.contains(&hwnd) && self.is_native_fullscreen(hwnd, hmon) {
+            if !self.native_fullscreen.contains(&hwnd)
+                && self.positioned.contains(&hwnd)
+                && self.is_native_fullscreen(hwnd, hmon) {
                 self.apply_layout(hmon);
             }
         }
@@ -866,6 +886,11 @@ impl AppState {
     /// Called at ~60fps. Advances animations and handles nav confirmation / timeout.
     pub fn tick(&mut self) {
         self.try_reload_config();
+        if win32::tick_gradient_animation() {
+            if let Some(border) = self.border_hwnd {
+                win32::invalidate_border(border);
+            }
+        }
         self.check_monitor_drift();
         self.check_native_fullscreen_entry();
         self.check_native_fullscreen_exit();

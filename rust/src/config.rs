@@ -78,6 +78,10 @@ pub struct Config {
     #[serde(default = "default_gradient_midpoint")]
     pub border_gradient_midpoint: f32,
 
+    /// Gradient rotation speed in degrees per second (0 = static, positive = clockwise).
+    #[serde(default)]
+    pub border_gradient_speed: f32,
+
     #[serde(default = "default_border_width")]
     pub border_width: i32,
 
@@ -160,6 +164,7 @@ impl Default for Config {
             border_color2:       default_border_color(),
             border_gradient_angle:    0,
             border_gradient_midpoint: 0.5,
+            border_gradient_speed:    0.0,
             border_width:        default_border_width(),
             border_radius:       0,
             strip_border_color:  default_strip_border_color(),

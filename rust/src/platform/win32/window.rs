@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
     GWL_EXSTYLE, IDC_ARROW, SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT,
     SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WS_EX_TOOLWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     HWND_NOTOPMOST, HWND_TOPMOST,
 };
 
@@ -226,6 +226,10 @@ pub fn manageable_reject_reason(raw: u64) -> &'static str {
 }
 
 /// Returns true if `raw` appears to be parked off-screen at `PARK_COORD`.
+pub fn is_window_topmost(raw: u64) -> bool {
+    unsafe { GetWindowLongPtrW(to_hwnd(raw), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
 pub fn is_window_parked(raw: u64) -> bool {
     get_window_rect(raw).map(|r| r.x < -1000 || r.y < -1000).unwrap_or(false)
 }
