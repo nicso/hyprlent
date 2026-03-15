@@ -731,6 +731,11 @@ impl AppState {
         self.config = new_cfg;
         win32::apply_display_config(&self.config);
         self.apply_all_layouts_immediate();
+        // Force a repaint of the border overlay so the new colours/gradient
+        // are visible immediately without requiring a focus change.
+        if let Some(border) = self.border_hwnd {
+            win32::invalidate_border(border);
+        }
         log!("config hot-reloaded");
     }
 

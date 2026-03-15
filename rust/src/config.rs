@@ -63,6 +63,21 @@ pub struct Config {
     #[serde(default = "default_border_color")]
     pub border_color: HexColor,
 
+    /// Second gradient color. When different from `border_color`, the border is
+    /// drawn as a linear gradient. Defaults to `border_color` (= no gradient).
+    #[serde(default = "default_border_color")]
+    pub border_color2: HexColor,
+
+    /// Gradient angle in degrees (0 = left→right, 90 = top→bottom, 45 = diagonal).
+    /// Only used when `border_color2` differs from `border_color`.
+    #[serde(default)]
+    pub border_gradient_angle: i32,
+
+    /// Position of the 50% blend point along the gradient (0.0–1.0, default 0.5 = linear).
+    /// < 0.5 shifts the midpoint towards `border_color`, > 0.5 towards `border_color2`.
+    #[serde(default = "default_gradient_midpoint")]
+    pub border_gradient_midpoint: f32,
+
     #[serde(default = "default_border_width")]
     pub border_width: i32,
 
@@ -115,6 +130,7 @@ pub struct Config {
 
 }
 
+fn default_gradient_midpoint() -> f32    { 0.5 }
 fn default_strip_font_size()   -> i32    { 14 }
 fn default_strip_text_margin() -> i32    { 4 }
 fn default_animation_ms()     -> u32    { 150 }
@@ -141,6 +157,9 @@ impl Default for Config {
             strip_gap:           default_strip_gap(),
             strip_stack_gap:     default_strip_stack_gap(),
             border_color:        default_border_color(),
+            border_color2:       default_border_color(),
+            border_gradient_angle:    0,
+            border_gradient_midpoint: 0.5,
             border_width:        default_border_width(),
             border_radius:       0,
             strip_border_color:  default_strip_border_color(),

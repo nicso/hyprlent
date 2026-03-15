@@ -3,14 +3,16 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT as WINRECT, WPARAM};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::{
-    BACKGROUND_MODE, BeginPaint, CombineRgn, CreateFontIndirectW, CreateRectRgn,
+    BACKGROUND_MODE, BeginPaint, BitBlt, BITMAPINFO, BITMAPINFOHEADER,
+    CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, CreateRectRgn,
     CreateRoundRectRgn, CreateSolidBrush,
-    DeleteObject, EndPaint, FillRect, FillRgn,
+    DeleteDC, DeleteObject, DIB_RGB_COLORS, EndPaint, FillRect, FillRgn,
     FONT_CHARSET, FONT_OUTPUT_PRECISION,
-    HBRUSH, HFONT, HGDIOBJ, HRGN, InvalidateRect, LOGFONTW,
+    HBRUSH, HFONT, HGDIOBJ, HRGN, HDC, InvalidateRect, LOGFONTW,
     PAINTSTRUCT, GRAPHICS_MODE, RGN_DIFF, SelectObject, SetBkMode, SetGraphicsMode,
-    SetTextColor, TextOutW,
+    SetTextColor, SRCCOPY, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -40,11 +42,146 @@ unsafe fn fill_frame_rects(
     }
 }
 
+/// Draw a gradient border frame using a 32bpp DIB.
+///
+/// `c1`, `c2` are COLORREF values (0x00BBGGRR).
+/// `angle_deg` is the gradient direction in degrees (0 = left→right, 90 = top→bottom).
+/// Interior pixels are set to `BORDER_KEY` (transparent via `LWA_COLORKEY`).
+unsafe fn draw_gradient_border(
+    hdc: HDC, w: i32, h: i32, bw: i32, radius: i32,
+    c1: u32, c2: u32, angle_deg: i32,
+) {
+    unsafe {
+        if bw <= 0 || w <= 0 || h <= 0 { return; }
+        let bw = bw.min(w / 2).min(h / 2).max(1);
+
+        // Gradient direction unit vector.
+        let angle_rad = (angle_deg as f32).to_radians();
+        let dx = angle_rad.cos();
+        let dy = angle_rad.sin();
+
+        // Project all four corners onto the gradient axis to find the scalar range.
+        let projs = [
+            0.0f32,
+            w as f32 * dx,
+            h as f32 * dy,
+            w as f32 * dx + h as f32 * dy,
+        ];
+        let pmin = projs.iter().cloned().fold(f32::INFINITY, f32::min);
+        let pmax = projs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let range = (pmax - pmin).max(1.0);
+
+        // COLORREF = 0x00BBGGRR: R in bits 0-7, G in 8-15, B in 16-23.
+        let r1 = (c1 & 0xFF) as f32;
+        let g1 = ((c1 >> 8) & 0xFF) as f32;
+        let b1 = ((c1 >> 16) & 0xFF) as f32;
+        let r2 = (c2 & 0xFF) as f32;
+        let g2 = ((c2 >> 8) & 0xFF) as f32;
+        let b2 = ((c2 >> 16) & 0xFF) as f32;
+
+        // DIB 32bpp BI_RGB pixels are stored [B, G, R, 0] per pixel in memory.
+        // As u32 little-endian: B | G<<8 | R<<16.
+        // COLORREF→DIB: swap R (bits 0-7) and B (bits 16-23).
+        let colorref_to_dib = |c: u32| -> u32 {
+            ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+        };
+        let key_dib: u32 = colorref_to_dib(BORDER_KEY);
+
+        // Midpoint: position (0..1) where the 50% blend falls.
+        // Remap t with a power curve: t' = t^(ln(0.5)/ln(mid)).
+        let mid = f32::from_bits(DISP_BORDER_GRADIENT_MIDPOINT.load(Ordering::Relaxed))
+            .clamp(0.001, 0.999);
+        let mid_exp = (0.5_f32.ln() / mid.ln());
+
+        let gradient_dib = |x: i32, y: i32| -> u32 {
+            let t = ((x as f32 * dx + y as f32 * dy - pmin) / range).clamp(0.0, 1.0);
+            let t = t.powf(mid_exp);
+            let r = (r1 + (r2 - r1) * t) as u32;
+            let g = (g1 + (g2 - g1) * t) as u32;
+            let b = (b1 + (b2 - b1) * t) as u32;
+            r << 16 | g << 8 | b
+        };
+
+        // Create a memory DC and top-down 32bpp DIB.
+        let hdc_mem = CreateCompatibleDC(hdc);
+        if hdc_mem.0.is_null() { return; }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize:          std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth:         w,
+                biHeight:        -h,  // negative = top-down
+                biPlanes:        1,
+                biBitCount:      32,
+                biCompression:   0,   // BI_RGB
+                biSizeImage:     0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed:       0,
+                biClrImportant:  0,
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm = match CreateDIBSection(
+            hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr,
+            HANDLE(std::ptr::null_mut()), 0,
+        ) {
+            Ok(h) if !h.is_invalid() => h,
+            _ => { let _ = DeleteDC(hdc_mem); return; }
+        };
+        let old = SelectObject(hdc_mem, HGDIOBJ(hbm.0));
+
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (w * h) as usize);
+
+        // Fill the four border bands with gradient; interior rows with key.
+        for y in 0..bw {
+            for x in 0..w { pixels[(y * w + x) as usize] = gradient_dib(x, y); }
+        }
+        for y in (h - bw)..h {
+            for x in 0..w { pixels[(y * w + x) as usize] = gradient_dib(x, y); }
+        }
+        for y in bw..(h - bw) {
+            for x in 0..bw      { pixels[(y * w + x) as usize] = gradient_dib(x, y); }
+            pixels[(y * w + bw) as usize..(y * w + w - bw) as usize].fill(key_dib);
+            for x in (w - bw)..w { pixels[(y * w + x) as usize] = gradient_dib(x, y); }
+        }
+
+        // For rounded corners, use GDI regions to paint exterior corners and
+        // interior with the transparency key directly on the memory DC.
+        if radius > 0 {
+            let r2 = radius * 2;
+            let inner_r = (radius - bw).max(0) * 2;
+            let outer_rgn   = CreateRoundRectRgn(0,  0,  w,      h,      r2,      r2);
+            let inner_rgn   = CreateRoundRectRgn(bw, bw, w - bw, h - bw, inner_r, inner_r);
+            let full_rgn    = CreateRectRgn(0, 0, w, h);
+            let corners_rgn = CreateRectRgn(0, 0, 0, 0);
+            let _ = CombineRgn(corners_rgn, full_rgn, outer_rgn, RGN_DIFF);
+            let key_br = CreateSolidBrush(windows::Win32::Foundation::COLORREF(BORDER_KEY));
+            let _ = FillRgn(hdc_mem, corners_rgn, key_br);
+            let _ = FillRgn(hdc_mem, inner_rgn,   key_br);
+            let _ = DeleteObject(HGDIOBJ(corners_rgn.0));
+            let _ = DeleteObject(HGDIOBJ(full_rgn.0));
+            let _ = DeleteObject(HGDIOBJ(outer_rgn.0));
+            let _ = DeleteObject(HGDIOBJ(inner_rgn.0));
+            let _ = DeleteObject(HGDIOBJ(key_br.0));
+        }
+
+        let _ = BitBlt(hdc, 0, 0, w, h, hdc_mem, 0, 0, SRCCOPY);
+        SelectObject(hdc_mem, old);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let _ = DeleteDC(hdc_mem);
+    }
+}
+
 // ─── Runtime-configurable display values ─────────────────────────────────────
 // Updated by apply_display_config(); read on every WM_PAINT.
 
-static DISP_BORDER_COLOR:       AtomicU32 = AtomicU32::new(0x00FFCC00);
-static DISP_BORDER_W:           AtomicI32 = AtomicI32::new(3);
+static DISP_BORDER_COLOR:            AtomicU32 = AtomicU32::new(0x0000CCFF);
+static DISP_BORDER_COLOR2:           AtomicU32 = AtomicU32::new(0x0000CCFF);
+static DISP_BORDER_GRADIENT_ANGLE:    AtomicI32 = AtomicI32::new(0);
+static DISP_BORDER_GRADIENT_MIDPOINT: AtomicU32 = AtomicU32::new(0x3F000000); // f32::to_bits(0.5)
+static DISP_BORDER_W:                AtomicI32 = AtomicI32::new(3);
 static DISP_STRIP_BORDER_COLOR: AtomicU32 = AtomicU32::new(0x00FFCC00);
 static DISP_STRIP_BORDER_W:     AtomicI32 = AtomicI32::new(1);
 static DISP_STRIP_BG:           AtomicU32 = AtomicU32::new(0x00282828);
@@ -58,7 +195,10 @@ static DISP_STRIP_TEXT_MARGIN:  AtomicI32 = AtomicI32::new(4);
 /// Apply display-related config fields to the atomic globals.
 /// Call once at startup and again on hot-reload.
 pub fn apply_display_config(cfg: &crate::config::Config) {
-    DISP_BORDER_COLOR      .store(cfg.border_color.as_bgr(),       Ordering::Relaxed);
+    DISP_BORDER_COLOR      .store(cfg.border_color.as_bgr(),          Ordering::Relaxed);
+    DISP_BORDER_COLOR2     .store(cfg.border_color2.as_bgr(),         Ordering::Relaxed);
+    DISP_BORDER_GRADIENT_ANGLE   .store(cfg.border_gradient_angle,                Ordering::Relaxed);
+    DISP_BORDER_GRADIENT_MIDPOINT.store(cfg.border_gradient_midpoint.to_bits(),   Ordering::Relaxed);
     DISP_BORDER_W          .store(cfg.border_width,                Ordering::Relaxed);
     DISP_STRIP_BORDER_COLOR.store(cfg.strip_border_color.as_bgr(), Ordering::Relaxed);
     DISP_STRIP_BORDER_W    .store(cfg.strip_border_width,          Ordering::Relaxed);
@@ -139,6 +279,10 @@ pub fn hide_border(raw: u64) {
     unsafe { let _ = ShowWindow(to_hwnd(raw), SW_HIDE); }
 }
 
+pub fn invalidate_border(raw: u64) {
+    unsafe { let _ = InvalidateRect(to_hwnd(raw), None, true); }
+}
+
 unsafe extern "system" fn border_wnd_proc(
     hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
 ) -> LRESULT {
@@ -157,24 +301,33 @@ unsafe extern "system" fn border_wnd_proc(
             FillRect(hdc, &rc, key_brush);
             let _ = DeleteObject(HGDIOBJ(key_brush.0));
 
-            let color = DISP_BORDER_COLOR.load(Ordering::Relaxed);
+            let c1     = DISP_BORDER_COLOR.load(Ordering::Relaxed);
+            let c2     = DISP_BORDER_COLOR2.load(Ordering::Relaxed);
             let radius = DISP_BORDER_RADIUS.load(Ordering::Relaxed);
-            let bb: HBRUSH = CreateSolidBrush(COLORREF(color));
-            if radius <= 0 {
-                fill_frame_rects(hdc, w, h, bw, bb);
+            let angle  = DISP_BORDER_GRADIENT_ANGLE.load(Ordering::Relaxed);
+
+            if c1 != c2 {
+                // Gradient path: render via DIB then BitBlt.
+                draw_gradient_border(hdc, w, h, bw, radius, c1, c2, angle);
             } else {
-                let r2 = radius * 2;
-                let inner_r = (radius - bw).max(0) * 2;
-                let outer: HRGN = CreateRoundRectRgn(0,   0,   w,      h,      r2,      r2);
-                let inner: HRGN = CreateRoundRectRgn(bw,  bw,  w - bw, h - bw, inner_r, inner_r);
-                let frame: HRGN = CreateRectRgn(0, 0, 0, 0);
-                let _ = CombineRgn(frame, outer, inner, RGN_DIFF);
-                _ = FillRgn(hdc, frame, bb);
-                let _ = DeleteObject(HGDIOBJ(frame.0));
-                let _ = DeleteObject(HGDIOBJ(outer.0));
-                let _ = DeleteObject(HGDIOBJ(inner.0));
+                // Solid path (existing behaviour).
+                let bb: HBRUSH = CreateSolidBrush(COLORREF(c1));
+                if radius <= 0 {
+                    fill_frame_rects(hdc, w, h, bw, bb);
+                } else {
+                    let r2 = radius * 2;
+                    let inner_r = (radius - bw).max(0) * 2;
+                    let outer: HRGN = CreateRoundRectRgn(0,   0,   w,      h,      r2,      r2);
+                    let inner: HRGN = CreateRoundRectRgn(bw,  bw,  w - bw, h - bw, inner_r, inner_r);
+                    let frame: HRGN = CreateRectRgn(0, 0, 0, 0);
+                    let _ = CombineRgn(frame, outer, inner, RGN_DIFF);
+                    _ = FillRgn(hdc, frame, bb);
+                    let _ = DeleteObject(HGDIOBJ(frame.0));
+                    let _ = DeleteObject(HGDIOBJ(outer.0));
+                    let _ = DeleteObject(HGDIOBJ(inner.0));
+                }
+                let _ = DeleteObject(HGDIOBJ(bb.0));
             }
-            let _ = DeleteObject(HGDIOBJ(bb.0));
 
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
