@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT as WINRECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Console::GetConsoleWindow;
 use windows::Win32::System::Threading::{
@@ -352,6 +353,16 @@ pub fn apply_window_positions(positions: &[(u64, Rect)]) {
 
         if let Err(e) = EndDeferWindowPos(hdwp) {
             tracing::warn!("EndDeferWindowPos failed: {e:?}");
+        }
+
+        // Force each window to process any pending WM_PAINT immediately.
+        // Without this, DWM may composite a frame before the app has painted
+        // the newly-exposed area (e.g. when a window grows), causing a
+        // one-frame black flash.  UpdateWindow is a no-op when the update
+        // region is empty, so there is no overhead for windows that are
+        // moving but not resizing.
+        for &(raw, _) in positions {
+            let _ = UpdateWindow(to_hwnd(raw));
         }
     }
 }
