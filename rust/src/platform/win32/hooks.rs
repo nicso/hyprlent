@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -317,11 +318,18 @@ pub fn create_msg_window() {
 
 pub fn message_loop(
     mut on_hotkey:         impl FnMut(i32),
-    mut on_tick:           impl FnMut(), // ~60fps tick
+    mut on_tick:           impl FnMut(),
     mut on_display_change: impl FnMut(),
 ) {
     unsafe {
-        let tick_timer = SetTimer(None, 0, 16, None); // ~60fps
+        // Raise Windows timer resolution to 1 ms so the 4 ms tick timer is
+        // actually accurate.  Without this, the default resolution is ~15.6 ms
+        // and SetTimer(4) would fire at 16 ms intervals.
+        timeBeginPeriod(1);
+
+        // 4 ms tick ≈ 250 Hz — gives the spring integrator enough steps per
+        // frame to produce silky motion on 60/120/144/240 Hz displays.
+        let tick_timer = SetTimer(None, 0, 4, None);
         if tick_timer == 0 { tracing::warn!("tick timer failed"); }
 
         let mut msg = MSG::default();
@@ -337,6 +345,8 @@ pub fn message_loop(
                 DispatchMessageW(&msg);
             }
         }
+
         if tick_timer != 0 { let _ = KillTimer(None, tick_timer); }
+        timeEndPeriod(1);
     }
 }

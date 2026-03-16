@@ -75,10 +75,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(console_hwnd: Option<u64>, config: Config, config_path: PathBuf) -> Self {
-        let animation = AnimationEngine::new(
-            Duration::from_millis(config.animation_ms as u64),
-            Easing::from_str(&config.animation_easing),
-        );
+        let snap = config.animation_ms == 0;
+        let duration = Duration::from_millis(config.animation_ms as u64);
+        let easing = Easing::from_str(&config.animation_easing);
+        let mut animation = AnimationEngine::new(duration, easing);
+        animation.snap = snap;
         Self {
             carousels:      HashMap::new(),
             win_monitor:    HashMap::new(),
@@ -718,10 +719,10 @@ impl AppState {
     /// Apply initial layout with no animation — used at startup so windows snap
     /// to their positions immediately and the border is correctly placed from frame 0.
     pub fn apply_all_layouts_immediate(&mut self) {
-        let saved = self.animation.duration;
-        self.animation.duration = Duration::ZERO;
+        let saved = self.animation.snap;
+        self.animation.snap = true;
         self.apply_all_layouts();
-        self.animation.duration = saved;
+        self.animation.snap = saved;
     }
 
     /// Check if hyprlent.toml has changed and reload it if so.
@@ -737,15 +738,10 @@ impl AppState {
         self.config_mtime = mtime;
 
         let (new_cfg, _, _, _) = crate::config::load(&self.config_path);
-        // Update animation engine if timing changed.
-        if new_cfg.animation_ms != self.config.animation_ms
-            || new_cfg.animation_easing != self.config.animation_easing
-        {
-            self.animation = crate::core::animation::AnimationEngine::new(
-                std::time::Duration::from_millis(new_cfg.animation_ms as u64),
-                crate::core::animation::Easing::from_str(&new_cfg.animation_easing),
-            );
-        }
+        // Update animation parameters on hot-reload.
+        self.animation.duration = Duration::from_millis(new_cfg.animation_ms as u64);
+        self.animation.easing   = Easing::from_str(&new_cfg.animation_easing);
+        self.animation.snap     = new_cfg.animation_ms == 0;
         self.config = new_cfg;
         win32::apply_display_config(&self.config);
         win32::init_keybindings(&self.config.keybindings);
@@ -963,6 +959,7 @@ impl AppState {
     pub fn restore_all(&mut self) {
         // Stop all animations before restoring — we want immediate snap.
         self.animation = AnimationEngine::new(Duration::ZERO, Easing::Linear);
+        self.animation.snap = true;
         // Remove HWND_TOPMOST from any fullscreen windows before repositioning.
         for (&hwnd, &frac) in &self.win_frac {
             if frac >= FRAC_FULLSCREEN {

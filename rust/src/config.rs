@@ -123,7 +123,7 @@ pub struct Config {
     #[serde(default = "default_strip_text_margin")]
     pub strip_text_margin: i32,
 
-    /// Animation duration in milliseconds. 0 = instant snap.
+    /// Set to 0 to disable animations entirely (instant snap).
     #[serde(default = "default_animation_ms")]
     pub animation_ms: u32,
 
@@ -232,7 +232,7 @@ fn default_gradient_midpoint() -> f32    { 0.65 }
 fn default_strip_font_size()   -> i32    { 20 }
 fn default_strip_text_margin() -> i32    { 64 }
 fn default_animation_ms()      -> u32    { 100 }
-fn default_animation_easing()  -> String { "ease_in_out".to_string() }
+fn default_animation_easing()  -> String { "ease_in_out".into() }
 fn default_tile_count()        -> usize  { 3 }
 fn default_true()              -> bool   { true }
 fn default_false()             -> bool   { false }
