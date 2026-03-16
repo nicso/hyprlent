@@ -143,9 +143,12 @@ fn main() {
     // bypass this as a window manager.  Restored on exit.
     win32::disable_foreground_lock();
 
-    // Apply display config (border colours & sizes) from loaded config
+    // Apply display config (border colours & sizes) and keybindings from loaded config
     if let Some(app) = APP.get() {
-        if let Ok(s) = app.lock() { win32::apply_display_config(&s.config); }
+        if let Ok(s) = app.lock() {
+            win32::apply_display_config(&s.config);
+            win32::init_keybindings(&s.config.keybindings);
+        }
     }
 
     // Apply initial layout — snap immediately, no animation at startup.

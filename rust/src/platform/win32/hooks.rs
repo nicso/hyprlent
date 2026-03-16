@@ -33,16 +33,85 @@ const VK_MENU_K:    u16 = 0x12; // Alt
 const VK_LWIN_K:    u16 = 0x5B;
 const VK_RWIN_K:    u16 = 0x5C;
 
-// Scan codes (layout-independent, match AHK SC024/SC026/SC017/SC025)
-const SC_LEFT_NAV: u32  = 0x24; // QWERTY J  (Ergo-L R)
-const SC_RIGHT_NAV: u32 = 0x26; // QWERTY L  (Ergo-L I)
-const SC_UP_NAV: u32    = 0x17; // QWERTY I  (Ergo-L D)
-const SC_DOWN_NAV: u32  = 0x25; // QWERTY K  (Ergo-L T)
-const SC_CLOSE: u32     = 0x10; // QWERTY Q
-const SC_1: u32 = 0x02;
-const SC_2: u32 = 0x03;
-const SC_3: u32 = 0x04;
-const SC_4: u32 = 0x05;
+// Modifier bitmask used by the dynamic keybinding table
+const MOD_WIN:   u8 = 0b0001;
+const MOD_SHIFT: u8 = 0b0010;
+const MOD_CTRL:  u8 = 0b0100;
+const MOD_ALT:   u8 = 0b1000;
+
+// ─── Dynamic keybinding table ─────────────────────────────────────────────────
+
+// Each entry is (modifier_mask, scan_code, hotkey_id).
+// Populated at startup (and on hot-reload) from Config::keybindings.
+static BINDINGS: std::sync::Mutex<Vec<(u8, u32, i32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Load (or reload) keybindings from config.  Safe to call at any time.
+pub fn init_keybindings(kb: &crate::config::Keybindings) {
+    let pairs: &[(&str, i32)] = &[
+        (&kb.nav_prev,   HK_NAV_PREV),
+        (&kb.nav_next,   HK_NAV_NEXT),
+        (&kb.fam_prev,   HK_FAM_PREV),
+        (&kb.fam_next,   HK_FAM_NEXT),
+        (&kb.grow,       HK_GROW),
+        (&kb.shrink,     HK_SHRINK),
+        (&kb.swap_left,  HK_SWAP_LEFT),
+        (&kb.swap_right, HK_SWAP_RIGHT),
+        (&kb.close,      HK_CLOSE),
+        (&kb.tile_1,     HK_TILE_1),
+        (&kb.tile_2,     HK_TILE_2),
+        (&kb.tile_3,     HK_TILE_3),
+        (&kb.tile_4,     HK_TILE_4),
+        (&kb.mon_left,   HK_MON_LEFT),
+        (&kb.mon_right,  HK_MON_RIGHT),
+        (&kb.mon_up,     HK_MON_UP),
+        (&kb.mon_down,   HK_MON_DOWN),
+        (&kb.send_left,  HK_SEND_LEFT),
+        (&kb.send_right, HK_SEND_RIGHT),
+        (&kb.send_up,    HK_SEND_UP),
+        (&kb.send_down,  HK_SEND_DOWN),
+    ];
+    let mut v = Vec::with_capacity(pairs.len());
+    for &(s, id) in pairs {
+        match parse_binding(s) {
+            Some((mods, scan)) => v.push((mods, scan, id)),
+            None => tracing::warn!("keybinding invalid (id={id}): {s:?}"),
+        }
+    }
+    if let Ok(mut b) = BINDINGS.lock() { *b = v; }
+}
+
+fn parse_binding(s: &str) -> Option<(u8, u32)> {
+    let mut mods = 0u8;
+    let mut scan = None;
+    for part in s.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "win"              => mods |= MOD_WIN,
+            "shift"            => mods |= MOD_SHIFT,
+            "ctrl" | "control" => mods |= MOD_CTRL,
+            "alt"              => mods |= MOD_ALT,
+            k                  => scan = key_to_scan(k),
+        }
+    }
+    scan.map(|sc| (mods, sc))
+}
+
+fn key_to_scan(k: &str) -> Option<u32> {
+    match k {
+        "q"=>Some(0x10),"w"=>Some(0x11),"e"=>Some(0x12),"r"=>Some(0x13),
+        "t"=>Some(0x14),"y"=>Some(0x15),"u"=>Some(0x16),"i"=>Some(0x17),
+        "o"=>Some(0x18),"p"=>Some(0x19),
+        "a"=>Some(0x1E),"s"=>Some(0x1F),"d"=>Some(0x20),"f"=>Some(0x21),
+        "g"=>Some(0x22),"h"=>Some(0x23),"j"=>Some(0x24),"k"=>Some(0x25),
+        "l"=>Some(0x26),
+        "z"=>Some(0x2C),"x"=>Some(0x2D),"c"=>Some(0x2E),"v"=>Some(0x2F),
+        "b"=>Some(0x30),"n"=>Some(0x31),"m"=>Some(0x32),
+        "1"=>Some(0x02),"2"=>Some(0x03),"3"=>Some(0x04),"4"=>Some(0x05),
+        "5"=>Some(0x06),"6"=>Some(0x07),"7"=>Some(0x08),"8"=>Some(0x09),
+        "9"=>Some(0x0A),"0"=>Some(0x0B),
+        _ => None,
+    }
+}
 
 // ─── Hotkey IDs ───────────────────────────────────────────────────────────────
 
@@ -97,40 +166,18 @@ unsafe extern "system" fn keyboard_hook_proc(
                    || wparam.0 as u32 == WM_SYSKEYDOWN;
         if is_down {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let sc    = kb.scanCode;
-            let win   = key_down(VK_LWIN_K) || key_down(VK_RWIN_K);
-            let shift = key_down(VK_SHIFT_K);
-            let ctrl  = key_down(VK_CONTROL_K);
-            let alt   = key_down(VK_MENU_K);
+            let sc = kb.scanCode;
+            let cur_mods =
+                (if key_down(VK_LWIN_K) || key_down(VK_RWIN_K) { MOD_WIN   } else { 0 })
+              | (if key_down(VK_SHIFT_K)                        { MOD_SHIFT } else { 0 })
+              | (if key_down(VK_CONTROL_K)                      { MOD_CTRL  } else { 0 })
+              | (if key_down(VK_MENU_K)                         { MOD_ALT   } else { 0 });
 
-            let id: Option<i32> = match (win, shift, ctrl, alt, sc) {
-                // Win+Shift
-                (true, true,  false, false, SC_LEFT_NAV)  => Some(HK_NAV_PREV),
-                (true, true,  false, false, SC_RIGHT_NAV) => Some(HK_NAV_NEXT),
-                (true, true,  false, false, SC_UP_NAV)    => Some(HK_FAM_PREV),
-                (true, true,  false, false, SC_DOWN_NAV)  => Some(HK_FAM_NEXT),
-                (true, true,  false, false, SC_CLOSE)     => Some(HK_CLOSE),
-                (true, true,  false, false, SC_1)         => Some(HK_TILE_1),
-                (true, true,  false, false, SC_2)         => Some(HK_TILE_2),
-                (true, true,  false, false, SC_3)         => Some(HK_TILE_3),
-                (true, true,  false, false, SC_4)         => Some(HK_TILE_4),
-                // Win+Ctrl
-                (true, false, true,  false, SC_LEFT_NAV)  => Some(HK_SWAP_LEFT),
-                (true, false, true,  false, SC_RIGHT_NAV) => Some(HK_SWAP_RIGHT),
-                (true, false, true,  false, SC_UP_NAV)    => Some(HK_GROW),
-                (true, false, true,  false, SC_DOWN_NAV)  => Some(HK_SHRINK),
-                // Win+Alt
-                (true, false, false, true,  SC_LEFT_NAV)  => Some(HK_MON_LEFT),
-                (true, false, false, true,  SC_RIGHT_NAV) => Some(HK_MON_RIGHT),
-                (true, false, false, true,  SC_UP_NAV)    => Some(HK_MON_UP),
-                (true, false, false, true,  SC_DOWN_NAV)  => Some(HK_MON_DOWN),
-                // Win+Alt+Ctrl
-                (true, false, true,  true,  SC_LEFT_NAV)  => Some(HK_SEND_LEFT),
-                (true, false, true,  true,  SC_RIGHT_NAV) => Some(HK_SEND_RIGHT),
-                (true, false, true,  true,  SC_UP_NAV)    => Some(HK_SEND_UP),
-                (true, false, true,  true,  SC_DOWN_NAV)  => Some(HK_SEND_DOWN),
-                _ => None,
-            };
+            let id = BINDINGS.lock().ok().and_then(|b| {
+                b.iter()
+                    .find(|&&(mods, scan, _)| mods == cur_mods && scan == sc)
+                    .map(|&(_, _, id)| id)
+            });
 
             if let Some(hk_id) = id {
                 let tid = MAIN_THREAD_ID.load(Ordering::Relaxed);
