@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -9,7 +9,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    KillTimer, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowsHookExW,
+    PostThreadMessageW, RegisterClassExW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx,
     HHOOK, KBDLLHOOKSTRUCT, MSG, WNDCLASSEXW,
     WH_KEYBOARD_LL, WS_EX_NOACTIVATE, WS_OVERLAPPED,
@@ -24,7 +24,6 @@ const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const WM_HOTKEY: u32               = 0x0312;
 const WM_KEYDOWN: u32              = 0x0100;
 const WM_SYSKEYDOWN: u32           = 0x0104;
-const WM_TIMER: u32                = 0x0113;
 const HC_ACTION: i32               = 0;
 
 // VK codes for modifier detection
@@ -321,22 +320,34 @@ pub fn message_loop(
     mut on_tick:           impl FnMut(),
     mut on_display_change: impl FnMut(),
 ) {
+    // WM_APP (0x8000) is used as a private tick message posted by the DWM-sync thread.
+    const WM_TICK: u32 = 0x8000;
+
+    // Spawn a dedicated thread that calls DwmFlush() — which blocks until DWM
+    // commits the next composition frame — then immediately posts a tick message
+    // to the main thread.  This drives animation updates at exactly the monitor
+    // refresh rate (60/120/144/240 Hz), perfectly aligned with when frames are
+    // actually displayed.  Compared to SetTimer(4ms) this eliminates the jitter
+    // that comes from WM_TIMER low-priority delivery and the waste of updating
+    // positions multiple times per displayed frame.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let thread_id = unsafe { GetCurrentThreadId() };
+    std::thread::spawn(move || {
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            unsafe {
+                let _ = DwmFlush();
+                let _ = PostThreadMessageW(thread_id, WM_TICK, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+
     unsafe {
-        // Raise Windows timer resolution to 1 ms so the 4 ms tick timer is
-        // actually accurate.  Without this, the default resolution is ~15.6 ms
-        // and SetTimer(4) would fire at 16 ms intervals.
-        timeBeginPeriod(1);
-
-        // 4 ms tick ≈ 250 Hz — gives the spring integrator enough steps per
-        // frame to produce silky motion on 60/120/144/240 Hz displays.
-        let tick_timer = SetTimer(None, 0, 4, None);
-        if tick_timer == 0 { tracing::warn!("tick timer failed"); }
-
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY {
                 on_hotkey(msg.wParam.0 as i32);
-            } else if msg.message == WM_TIMER && msg.wParam.0 == tick_timer {
+            } else if msg.message == WM_TICK {
                 on_tick();
             } else if msg.message == WM_HYPRLENT_DISPLAY_CHANGE {
                 on_display_change();
@@ -345,8 +356,7 @@ pub fn message_loop(
                 DispatchMessageW(&msg);
             }
         }
-
-        if tick_timer != 0 { let _ = KillTimer(None, tick_timer); }
-        timeEndPeriod(1);
     }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
 }
