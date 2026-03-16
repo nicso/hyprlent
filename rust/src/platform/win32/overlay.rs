@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT as WINRECT, WPARAM};
 use windows::Win32::Foundation::HANDLE;
@@ -79,7 +79,7 @@ pub fn drop_border_dib_cache() {
 /// Interior pixels are set to `BORDER_KEY` (transparent via `LWA_COLORKEY`).
 unsafe fn draw_gradient_border(
     hdc: HDC, w: i32, h: i32, bw: i32, radius: i32,
-    c1: u32, c2: u32, angle_deg: i32,
+    c1: u32, c2: u32, angle_deg: i32, flash_t: f32, flash_c: u32,
 ) {
     unsafe {
         if bw <= 0 || w <= 0 || h <= 0 { return; }
@@ -127,12 +127,21 @@ unsafe fn draw_gradient_border(
             .clamp(0.001, 0.999);
         let mid_exp = (0.5_f32.ln() / mid.ln());
 
+        // Flash: R,G,B components of the flash color (COLORREF = 0x00BBGGRR)
+        let fr = (flash_c & 0xFF) as f32;
+        let fg = ((flash_c >> 8) & 0xFF) as f32;
+        let fb = ((flash_c >> 16) & 0xFF) as f32;
+
         let gradient_dib = |x: i32, y: i32| -> u32 {
             let t = ((x as f32 * dx + y as f32 * dy - pmin) / range).clamp(0.0, 1.0);
             let t = t.powf(mid_exp);
-            let r = (r1 + (r2 - r1) * t) as u32;
-            let g = (g1 + (g2 - g1) * t) as u32;
-            let b = (b1 + (b2 - b1) * t) as u32;
+            let r = r1 + (r2 - r1) * t;
+            let g = g1 + (g2 - g1) * t;
+            let b = b1 + (b2 - b1) * t;
+            // Blend toward flash color
+            let r = (r + (fr - r) * flash_t) as u32;
+            let g = (g + (fg - g) * flash_t) as u32;
+            let b = (b + (fb - b) * flash_t) as u32;
             r << 16 | g << 8 | b
         };
 
@@ -251,6 +260,48 @@ static DISP_STRIP_FONT_H:       AtomicI32 = AtomicI32::new(14);
 static DISP_BORDER_RADIUS:      AtomicI32 = AtomicI32::new(0);
 static DISP_STRIP_TEXT_MARGIN:  AtomicI32 = AtomicI32::new(4);
 
+// ─── Border focus flash ───────────────────────────────────────────────────────
+// On focus change: flash to FLASH_COLOR, then fade back over FLASH_MS ms.
+
+static DISP_BORDER_FLASH_COLOR:     AtomicU32 = AtomicU32::new(0x00FFFFFF); // white COLORREF
+static DISP_BORDER_FLASH_MS:        AtomicU32 = AtomicU32::new(300);
+/// Remaining flash time in ms; counts down each tick. 0 = inactive.
+static DISP_BORDER_FLASH_REMAINING: AtomicU32 = AtomicU32::new(0);
+/// Last hwnd the border was shown for — triggers flash when it changes.
+static BORDER_LAST_HWND:            AtomicU64 = AtomicU64::new(0);
+
+/// 1.0 at the moment of focus change, decays linearly to 0.0 over flash_ms.
+fn get_flash_t() -> f32 {
+    let remaining = DISP_BORDER_FLASH_REMAINING.load(Ordering::Relaxed) as f32;
+    let total     = DISP_BORDER_FLASH_MS.load(Ordering::Relaxed) as f32;
+    if total <= 0.0 || remaining <= 0.0 { return 0.0; }
+    (remaining / total).min(1.0)
+}
+
+/// Trigger a flash (called from show_border on hwnd change).
+fn trigger_border_flash() {
+    let ms = DISP_BORDER_FLASH_MS.load(Ordering::Relaxed);
+    if ms > 0 { DISP_BORDER_FLASH_REMAINING.store(ms, Ordering::Relaxed); }
+}
+
+/// Advance the flash timer by one tick (~16 ms). Returns true while flash is active.
+pub fn tick_border_flash() -> bool {
+    let remaining = DISP_BORDER_FLASH_REMAINING.load(Ordering::Relaxed);
+    if remaining == 0 { return false; }
+    DISP_BORDER_FLASH_REMAINING.store(remaining.saturating_sub(16), Ordering::Relaxed);
+    true
+}
+
+/// Lerp two COLORREF values (0x00BBGGRR each).
+fn lerp_colorref(a: u32, b: u32, t: f32) -> u32 {
+    let ar = (a & 0xFF) as f32; let ag = ((a >> 8) & 0xFF) as f32; let ab = ((a >> 16) & 0xFF) as f32;
+    let br = (b & 0xFF) as f32; let bg = ((b >> 8) & 0xFF) as f32; let bb = ((b >> 16) & 0xFF) as f32;
+    let r = (ar + (br - ar) * t) as u32;
+    let g = (ag + (bg - ag) * t) as u32;
+    let b = (ab + (bb - ab) * t) as u32;
+    r | (g << 8) | (b << 16)
+}
+
 /// Apply display-related config fields to the atomic globals.
 /// Call once at startup and again on hot-reload.
 pub fn apply_display_config(cfg: &crate::config::Config) {
@@ -269,8 +320,10 @@ pub fn apply_display_config(cfg: &crate::config::Config) {
     DISP_STRIP_BG          .store(cfg.strip_bg_color.as_bgr(),     Ordering::Relaxed);
     DISP_STRIP_BG_ALT      .store(cfg.strip_bg_color_alt.as_bgr(), Ordering::Relaxed);
     DISP_STRIP_FG          .store(cfg.strip_fg_color.as_bgr(),     Ordering::Relaxed);
-    DISP_BORDER_RADIUS     .store(cfg.border_radius,               Ordering::Relaxed);
-    DISP_STRIP_TEXT_MARGIN .store(cfg.strip_text_margin,           Ordering::Relaxed);
+    DISP_BORDER_RADIUS      .store(cfg.border_radius,                Ordering::Relaxed);
+    DISP_STRIP_TEXT_MARGIN  .store(cfg.strip_text_margin,            Ordering::Relaxed);
+    DISP_BORDER_FLASH_COLOR .store(cfg.border_flash_color.as_bgr(),  Ordering::Relaxed);
+    DISP_BORDER_FLASH_MS    .store(cfg.border_flash_ms,              Ordering::Relaxed);
 }
 
 /// Update DPI-scaled rendering values for the current monitor layout.
@@ -326,7 +379,14 @@ pub fn create_border_window() -> Option<u64> {
     }
 }
 
-pub fn show_border(raw: u64, rect: Rect) {
+/// `raw` = border overlay HWND, `content` = decorated content window HWND.
+/// Flash triggers when the decorated window changes.
+pub fn show_border(raw: u64, rect: Rect, content: u64) {
+    let prev = BORDER_LAST_HWND.load(Ordering::Relaxed);
+    if prev != content {
+        BORDER_LAST_HWND.store(content, Ordering::Relaxed);
+        trigger_border_flash();
+    }
     let h = to_hwnd(raw);
     unsafe {
         let _ = SetWindowPos(
@@ -377,19 +437,22 @@ unsafe extern "system" fn border_wnd_proc(
             let c2     = DISP_BORDER_COLOR2.load(Ordering::Relaxed);
             let radius = DISP_BORDER_RADIUS.load(Ordering::Relaxed);
             let angle  = DISP_BORDER_GRADIENT_ANGLE.load(Ordering::Relaxed);
+            let flash_t = get_flash_t();
+            let flash_c = DISP_BORDER_FLASH_COLOR.load(Ordering::Relaxed);
 
             if c1 != c2 {
                 // Gradient path: the DIB already fills the entire window
                 // (interior = BORDER_KEY, frame = gradient) in a single BitBlt.
                 // No initial FillRect needed — avoids a transparent flash between
                 // the clear and the draw that DWM could snapshot.
-                draw_gradient_border(hdc, w, h, bw, radius, c1, c2, angle);
+                draw_gradient_border(hdc, w, h, bw, radius, c1, c2, angle, flash_t, flash_c);
             } else {
                 // Solid path: fill entire window with key first, then draw frame.
                 let key_brush: HBRUSH = CreateSolidBrush(COLORREF(BORDER_KEY));
                 FillRect(hdc, &rc, key_brush);
                 let _ = DeleteObject(HGDIOBJ(key_brush.0));
-                let bb: HBRUSH = CreateSolidBrush(COLORREF(c1));
+                let paint_c = if flash_t > 0.0 { lerp_colorref(c1, flash_c, flash_t) } else { c1 };
+                let bb: HBRUSH = CreateSolidBrush(COLORREF(paint_c));
                 if radius <= 0 {
                     fill_frame_rects(hdc, w, h, bw, bb);
                 } else {

@@ -82,6 +82,15 @@ pub struct Config {
     #[serde(default)]
     pub border_gradient_speed: f32,
 
+    /// Color the border flashes to on focus change, then fades back from.
+    /// Set border_flash_ms = 0 to disable.
+    #[serde(default = "default_border_flash_color")]
+    pub border_flash_color: HexColor,
+
+    /// Duration of the focus flash fade in milliseconds (0 = disabled).
+    #[serde(default = "default_border_flash_ms")]
+    pub border_flash_ms: u32,
+
     #[serde(default = "default_border_width")]
     pub border_width: i32,
 
@@ -230,6 +239,8 @@ fn default_false()             -> bool   { false }
 fn default_strip_width()       -> i32    { 30 }
 fn default_strip_gap()         -> i32    { 2 }
 fn default_strip_stack_gap()   -> i32    { 3 }
+fn default_border_flash_color() -> HexColor { HexColor::from_rgb_str("#FFFFFF").unwrap() }
+fn default_border_flash_ms()    -> u32      { 300 }
 fn default_border_color()      -> HexColor { HexColor::from_rgb_str("#718EB4").unwrap() }
 fn default_border_color2()     -> HexColor { HexColor::from_rgb_str("#C448AF").unwrap() }
 fn default_border_gradient_angle()    -> i32  { 65 }
@@ -255,6 +266,8 @@ impl Default for Config {
             border_gradient_angle:    default_border_gradient_angle(),
             border_gradient_midpoint: default_gradient_midpoint(),
             border_gradient_speed:    0.0,
+            border_flash_color:       default_border_flash_color(),
+            border_flash_ms:          default_border_flash_ms(),
             border_width:             default_border_width(),
             border_radius:            default_border_radius(),
             strip_border_color:       default_strip_border_color(),

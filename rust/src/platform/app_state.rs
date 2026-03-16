@@ -286,7 +286,7 @@ impl AppState {
                 if self.native_fullscreen.contains(&hwnd) {
                     win32::hide_border(border);
                 } else if let Some(rect) = win32::get_window_rect(hwnd) {
-                    win32::show_border(border, rect);
+                    win32::show_border(border, rect, hwnd);
                 }
             }
             self.focus.set_last_focused(hwnd);
@@ -701,7 +701,7 @@ impl AppState {
                         log!("  border → 0x{:X} ({},{} {}x{})",
                              active.0, target_rect.x, target_rect.y,
                              target_rect.width, target_rect.height);
-                        win32::show_border(border, *target_rect);
+                        win32::show_border(border, *target_rect, active.0);
                     }
                 } else {
                     win32::hide_border(border);
@@ -887,7 +887,8 @@ impl AppState {
     /// Called at ~60fps. Advances animations and handles nav confirmation / timeout.
     pub fn tick(&mut self) {
         self.try_reload_config();
-        if win32::tick_gradient_animation() {
+        let needs_repaint = win32::tick_gradient_animation() | win32::tick_border_flash();
+        if needs_repaint {
             if let Some(border) = self.border_hwnd {
                 win32::invalidate_border(border);
             }
@@ -922,7 +923,7 @@ impl AppState {
                         .filter(|h| self.win_monitor.contains_key(h)));
                 if let Some(hwnd) = active {
                     if let Some(&(_, rect)) = animated.iter().find(|(id, _)| *id == hwnd) {
-                        win32::show_border(border, rect);
+                        win32::show_border(border, rect, hwnd);
                     }
                 }
             }
