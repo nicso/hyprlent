@@ -14,10 +14,15 @@
 //!
 //! Falls back to direct `apply_window_positions` for any window whose thumbnail
 //! could not be registered (e.g. DWM unavailable, or window destroyed mid-anim).
+//!
+//! Writes a dedicated trace log to `hyprlent_anim.log` next to the executable.
+//! Each line is prefixed with milliseconds elapsed since process start.
 
 use std::collections::HashMap;
+use std::io::Write as IoWrite;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -40,15 +45,39 @@ use crate::core::model::Rect;
 fn to_hwnd(raw: u64) -> HWND { HWND(raw as usize as *mut _) }
 
 // DWM_TNF_* flags are not exported by windows-rs 0.58.
-const DWM_TNF_RECTDESTINATION:     u32 = 0x0001;
-const DWM_TNF_VISIBLE:             u32 = 0x0008;
-const DWM_TNF_SOURCECLIENTONLY:    u32 = 0x0010;
+const DWM_TNF_RECTDESTINATION:  u32 = 0x0001;
+const DWM_TNF_VISIBLE:          u32 = 0x0008;
+const DWM_TNF_SOURCECLIENTONLY: u32 = 0x0010;
 
 /// Colorkey painted as the overlay's entire background.
 /// DWM makes colorkey pixels transparent; thumbnail pixels have real colors and
 /// remain visible.  Chosen to be near-black but not pure black (0x000000 is
 /// common in real window content).
 const KEY_COLOR: u32 = 0x00010203;
+
+// ─── Logger ───────────────────────────────────────────────────────────────────
+
+static PROCESS_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+static ANIM_LOG: std::sync::LazyLock<Mutex<Option<std::fs::File>>> =
+    std::sync::LazyLock::new(|| {
+        let path = std::env::current_exe().ok()
+            .and_then(|p| p.parent().map(|d| d.join("hyprlent_anim.log")))
+            .unwrap_or_else(|| std::path::PathBuf::from("hyprlent_anim.log"));
+        Mutex::new(std::fs::File::create(path).ok())
+    });
+
+/// Write a timestamped line to `hyprlent_anim.log`.
+macro_rules! alog {
+    ($($arg:tt)*) => {{
+        let ms = PROCESS_START.elapsed().as_millis();
+        if let Ok(mut g) = ANIM_LOG.lock() {
+            if let Some(f) = g.as_mut() {
+                let _ = writeln!(f, "[+{ms:>8}ms] {}", format_args!($($arg)*));
+            }
+        }
+    }};
+}
 
 // ─── Module-level state ───────────────────────────────────────────────────────
 
@@ -57,11 +86,18 @@ static OVERLAY_RAW: AtomicU64 = AtomicU64::new(0);
 static OVERLAY_VX: AtomicI32 = AtomicI32::new(0);
 static OVERLAY_VY: AtomicI32 = AtomicI32::new(0);
 
-/// Source HWND → HTHUMBNAIL (isize).
-static THUMBS: std::sync::LazyLock<Mutex<HashMap<u64, isize>>> =
+struct Entry {
+    thumb:        isize,   // HTHUMBNAIL
+    begin_time:   Instant, // when begin() was called
+    final_rect:   Rect,    // target rect this animation is heading to
+    update_count: u32,     // number of update() calls since begin
+}
+
+/// Source HWND → animation entry.
+static THUMBS: std::sync::LazyLock<Mutex<HashMap<u64, Entry>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn lock() -> std::sync::MutexGuard<'static, HashMap<u64, isize>> {
+fn lock() -> std::sync::MutexGuard<'static, HashMap<u64, Entry>> {
     THUMBS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -76,6 +112,9 @@ unsafe extern "system" fn wnd_proc(
 /// Create the full-virtual-screen transparent thumbnail overlay.
 /// Must be called once at startup before any animation begins.
 pub fn create() -> Option<u64> {
+    // Force process-start timestamp initialisation before the first log line.
+    let _ = *PROCESS_START;
+
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = windows::core::w!("HyprlentAnimOverlay");
@@ -85,15 +124,13 @@ pub fn create() -> Option<u64> {
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
-        // Use a solid KEY_COLOR brush as the class background so DefWindowProcW
-        // paints the entire client area with the colorkey on WM_ERASEBKGND.
         use windows::Win32::Graphics::Gdi::CreateSolidBrush;
         let key_brush = CreateSolidBrush(COLORREF(KEY_COLOR));
 
         let wc = WNDCLASSEXW {
-            cbSize:       std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc:  Some(wnd_proc),
-            hInstance:    hinstance,
+            cbSize:        std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc:   Some(wnd_proc),
+            hInstance:     hinstance,
             lpszClassName: class,
             hbrBackground: key_brush,
             ..Default::default()
@@ -107,12 +144,8 @@ pub fn create() -> Option<u64> {
             None, None, hinstance, None,
         ).ok()?;
 
-        // Pixels matching KEY_COLOR → transparent; thumbnail pixels are visible.
         SetLayeredWindowAttributes(hwnd, COLORREF(KEY_COLOR), 0, LWA_COLORKEY).ok()?;
 
-        // HWND_TOPMOST so it floats above all app windows.  The border/strip overlays
-        // will be created after this call with the same HWND_TOPMOST flag, placing them
-        // naturally above the anim overlay in the z-order.
         let _ = SetWindowPos(
             hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
@@ -123,6 +156,7 @@ pub fn create() -> Option<u64> {
         OVERLAY_VX.store(vx, Ordering::Relaxed);
         OVERLAY_VY.store(vy, Ordering::Relaxed);
 
+        alog!("CREATE  overlay=0x{raw:X} vscreen=({vx},{vy} {vw}x{vh})");
         Some(raw)
     }
 }
@@ -133,50 +167,64 @@ pub fn create() -> Option<u64> {
 pub fn is_active(src: u64) -> bool { lock().contains_key(&src) }
 
 /// Begin (or redirect) a thumbnail animation for `src`.
-///
-/// - If not yet animating: registers a thumbnail, cloaks `src`, and moves it
-///   to `final_rect` immediately so the app can repaint at the final size.
-/// - If already animating (redirect): just moves `src` to the new `final_rect`;
-///   the existing thumbnail stays registered.
 pub fn begin(src: u64, final_rect: Rect) {
     let overlay_raw = OVERLAY_RAW.load(Ordering::Relaxed);
     if overlay_raw == 0 { return; }
 
-    if lock().contains_key(&src) {
-        // Redirect: update the window's target position; thumbnail stays.
+    let mut thumbs = lock();
+    if let Some(entry) = thumbs.get_mut(&src) {
+        // Redirect: window is already cloaked and animating — just move target.
+        let old = entry.final_rect;
+        entry.final_rect = final_rect;
+        drop(thumbs);
         move_window(src, final_rect);
+        alog!("REDIRECT 0x{src:X} old=({},{} {}x{}) new=({},{} {}x{})",
+            old.x, old.y, old.width, old.height,
+            final_rect.x, final_rect.y, final_rect.width, final_rect.height);
         return;
     }
+    drop(thumbs);
 
     unsafe {
-        // 1. Register thumbnail before cloaking so DWM captures the window at
-        //    its current visible state (no momentary blank).
-        let thumb = match DwmRegisterThumbnail(
-            to_hwnd(overlay_raw), to_hwnd(src),
-        ) {
+        // 1. Register thumbnail BEFORE cloaking so DWM captures current appearance.
+        let thumb = match DwmRegisterThumbnail(to_hwnd(overlay_raw), to_hwnd(src)) {
             Ok(t)  => t,
             Err(e) => {
-                tracing::warn!("DwmRegisterThumbnail 0x{src:X}: {e:?}");
-                return; // caller falls back to apply_window_positions
+                alog!("BEGIN   0x{src:X} FAILED DwmRegisterThumbnail: {e:?}  → fallback");
+                return;
             }
         };
-        lock().insert(src, thumb);
 
-        // 2. Cloak: DWM hides the window from view but continues compositing it
-        //    (it will paint internally at the final size while animation runs).
-        set_cloak(src, true);
+        alog!("BEGIN   0x{src:X} thumb=0x{thumb:X} target=({},{} {}x{})",
+            final_rect.x, final_rect.y, final_rect.width, final_rect.height);
 
-        // 3. Move to final position while cloaked — app starts painting there.
+        lock().insert(src, Entry {
+            thumb,
+            begin_time:   Instant::now(),
+            final_rect,
+            update_count: 0,
+        });
+
+        // 2. Cloak — window hidden but DWM still composites it.
+        let cloak_ok = set_cloak(src, true);
+        alog!("CLOAK   0x{src:X} ok={cloak_ok}");
+
+        // 3. Move to final rect while cloaked — app starts painting at final size.
         move_window(src, final_rect);
+        alog!("MOVE    0x{src:X} → ({},{} {}x{})",
+            final_rect.x, final_rect.y, final_rect.width, final_rect.height);
     }
 }
 
 /// Update the thumbnail destination to the current interpolated `rect`.
-/// Call once per tick for each in-progress animation.
-/// Returns `true` if the thumbnail was updated, `false` if none exists (fallback needed).
+/// Returns `true` if updated, `false` if no thumbnail exists (fallback needed).
 pub fn update(src: u64, rect: Rect) -> bool {
-    let thumbs = lock();
-    let &thumb = match thumbs.get(&src) { Some(t) => t, None => return false };
+    let mut thumbs = lock();
+    let entry = match thumbs.get_mut(&src) { Some(e) => e, None => return false };
+    let thumb = entry.thumb;
+    entry.update_count += 1;
+    let n = entry.update_count;
+    drop(thumbs);
 
     let vx = OVERLAY_VX.load(Ordering::Relaxed);
     let vy = OVERLAY_VY.load(Ordering::Relaxed);
@@ -193,31 +241,42 @@ pub fn update(src: u64, rect: Rect) -> bool {
         opacity:  255,
         ..Default::default()
     };
-    unsafe { let _ = DwmUpdateThumbnailProperties(thumb, &props); }
+    let res = unsafe { DwmUpdateThumbnailProperties(thumb, &props) };
+
+    // Log first frame, then every 10th, and errors always.
+    if n == 1 || n % 10 == 0 {
+        alog!("UPDATE  0x{src:X} #{n:>3} rect=({},{} {}x{}) client=({},{} {}x{})",
+            rect.x, rect.y, rect.width, rect.height,
+            rect.x - vx, rect.y - vy, rect.width, rect.height);
+    }
+    if let Err(e) = res {
+        alog!("UPDATE  0x{src:X} #{n} ERROR: {e:?}");
+    }
     true
 }
 
-/// Complete the animation: hide the thumbnail, uncloak `src` at its final
-/// position (which it has been painting at throughout the animation), and
-/// unregister the thumbnail.
+/// Complete the animation: hide thumbnail, uncloak, unregister.
 pub fn finish(src: u64) {
-    let thumb = match lock().remove(&src) { Some(t) => t, None => return };
+    let entry = match lock().remove(&src) { Some(e) => e, None => return };
+    let duration_ms = entry.begin_time.elapsed().as_millis();
+
+    alog!("FINISH  0x{src:X} duration={duration_ms}ms updates={}", entry.update_count);
 
     unsafe {
-        // Hide thumbnail first to avoid the brief overlap where both the thumbnail
-        // and the newly-uncloaked window are visible simultaneously.
+        // Hide thumbnail before uncloaking to avoid a flash.
         let hide = DWM_THUMBNAIL_PROPERTIES {
             dwFlags:  DWM_TNF_VISIBLE,
             fVisible: BOOL(0),
             ..Default::default()
         };
-        let _ = DwmUpdateThumbnailProperties(thumb, &hide);
-        let _ = DwmUnregisterThumbnail(thumb);
+        let hide_ok = DwmUpdateThumbnailProperties(entry.thumb, &hide).is_ok();
+        let unreg_ok = DwmUnregisterThumbnail(entry.thumb).is_ok();
+        alog!("UNREG   0x{src:X} hide_ok={hide_ok} unreg_ok={unreg_ok}");
 
-        // Uncloak: surface is already painted at the final position.
-        set_cloak(src, false);
+        // Uncloak: surface already painted at final position.
+        let uncloak_ok = set_cloak(src, false);
+        alog!("UNCLOAK 0x{src:X} ok={uncloak_ok}");
 
-        // Belt-and-suspenders: force immediate repaint in case DWM needs it.
         let _ = UpdateWindow(to_hwnd(src));
     }
 }
@@ -225,19 +284,21 @@ pub fn finish(src: u64) {
 /// Finish all active thumbnail animations (display change, restore_all, etc.).
 pub fn finish_all() {
     let srcs: Vec<u64> = lock().keys().copied().collect();
+    alog!("FINISH_ALL count={}", srcs.len());
     for src in srcs { finish(src); }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-fn set_cloak(src: u64, cloak: bool) {
+/// Apply DWMWA_CLOAK; returns `true` on success.
+fn set_cloak(src: u64, cloak: bool) -> bool {
     let v = BOOL(cloak as i32);
     unsafe {
-        let _ = DwmSetWindowAttribute(
+        DwmSetWindowAttribute(
             to_hwnd(src), DWMWA_CLOAK,
             &v as *const _ as *const _,
             std::mem::size_of::<BOOL>() as u32,
-        );
+        ).is_ok()
     }
 }
 
