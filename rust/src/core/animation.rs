@@ -102,14 +102,21 @@ impl AnimationEngine {
 
     pub fn clear(&mut self, id: u64) { self.active.remove(&id); }
 
-    pub fn tick(&mut self) -> Vec<(u64, Rect)> {
+    /// Returns `(ongoing, finished)` where `ongoing` is every active animation's
+    /// current interpolated rect (including the final-frame rect for animations
+    /// that just completed), and `finished` is the IDs of animations that
+    /// completed on this tick and have been removed from the active set.
+    pub fn tick(&mut self) -> (Vec<(u64, Rect)>, Vec<u64>) {
         let now = Instant::now();
-        let mut out = Vec::with_capacity(self.active.len());
+        let mut ongoing  = Vec::with_capacity(self.active.len());
+        let mut finished = Vec::new();
         self.active.retain(|&id, anim| {
-            out.push((id, anim.sample(now)));
-            !anim.is_done(now)
+            let done = anim.is_done(now);
+            ongoing.push((id, anim.sample(now)));
+            if done { finished.push(id); }
+            !done
         });
-        out
+        (ongoing, finished)
     }
 
     pub fn is_animating(&self, id: u64) -> bool { self.active.contains_key(&id) }

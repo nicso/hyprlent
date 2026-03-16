@@ -80,6 +80,10 @@ impl AppState {
         let easing = Easing::from_str(&config.animation_easing);
         let mut animation = AnimationEngine::new(duration, easing);
         animation.snap = snap;
+        // Create the thumbnail overlay first so border/strip overlays (created
+        // below) land on top of it in the HWND_TOPMOST z-order.
+        win32::anim_overlay::create();
+
         Self {
             carousels:      HashMap::new(),
             win_monitor:    HashMap::new(),
@@ -303,6 +307,7 @@ impl AppState {
 
     pub fn on_destroyed(&mut self, hwnd: u64) {
         self.focus.on_destroyed(hwnd);
+        win32::anim_overlay::finish(hwnd);
         self.animation.clear(hwnd);
         self.exe_cache.remove(&hwnd);
         if let Some(hmon) = self.win_monitor.remove(&hwnd) {
@@ -579,6 +584,7 @@ impl AppState {
             .map(|c| c.inactive_members().into_iter().map(|w| w.0).collect())
             .unwrap_or_default();
         for hwnd in inactive {
+            win32::anim_overlay::finish(hwnd);
             self.animation.clear(hwnd);
             win32::park_window(hwnd);
         }
@@ -612,6 +618,7 @@ impl AppState {
                 // Fullscreen: active window with FRAC_FULLSCREEN — cover the entire
                 // monitor (including taskbar) and skip normal tile/animation logic.
                 if Some(*wid) == active_wid && active_frac >= FRAC_FULLSCREEN {
+                    win32::anim_overlay::finish(wid.0);
                     self.animation.clear(wid.0);
                     if let Some(full_rect) = win32::get_monitor_rect(hmon) {
                         log!("  fullscreen 0x{:X} \"{}\" ({},{} {}x{})",
@@ -634,12 +641,18 @@ impl AppState {
                 // Never animate from a parked/off-screen position (x or y < -1000).
                 let from = if from.x < -1000 || from.y < -1000 { *rect } else { from };
                 self.animation.set_target(wid.0, from, *rect);
-                // Queue for batch snap when animation is disabled or target unchanged.
-                if !self.animation.is_animating(wid.0) {
+                if self.animation.is_animating(wid.0) {
+                    // Begin (or redirect) the DWM thumbnail animation: cloak the window
+                    // and move it to its final rect immediately so it can repaint there.
+                    win32::anim_overlay::begin(wid.0, *rect);
+                    self.positioned.insert(wid.0);
+                } else {
+                    // Snap mode or same target — no animation needed.
                     snap_batch.push((wid.0, *rect));
                 }
             } else {
-                // Strip: clear any animation, park the real window off-screen.
+                // Strip: finish any thumbnail, clear animation, park off-screen.
+                win32::anim_overlay::finish(wid.0);
                 self.animation.clear(wid.0);
                 win32::park_window(wid.0);
                 self.positioned.insert(wid.0);
@@ -898,9 +911,24 @@ impl AppState {
         // Expire stale focus entries — unblocks mouse clicks after the cooldown.
         self.focus.cleanup_stale();
 
-        // Apply interpolated positions atomically — one DeferWindowPos batch per tick.
-        let animated = self.animation.tick();
-        win32::apply_window_positions(&animated);
+        // Advance all active animations.
+        let (animated, finished) = self.animation.tick();
+
+        // Complete finished animations: hide thumbnail, uncloak window.
+        for &id in &finished {
+            win32::anim_overlay::finish(id);
+            self.positioned.insert(id);
+        }
+
+        // Tick active animations: update thumbnail dest rect, or fall back to
+        // direct SetWindowPos for windows where thumbnail registration failed.
+        let mut fallback: Vec<(u64, Rect)> = Vec::new();
+        for &(id, rect) in &animated {
+            if !finished.contains(&id) && !win32::anim_overlay::update(id, rect) {
+                fallback.push((id, rect));
+            }
+        }
+        if !fallback.is_empty() { win32::apply_window_positions(&fallback); }
 
         // Keep border in sync with the active window's animated position.
         // Without this the border snaps to the target while the window is still
@@ -957,6 +985,8 @@ impl AppState {
 
     /// Restore every tracked window to its original rect and hide all overlays.
     pub fn restore_all(&mut self) {
+        // Uncloak any windows currently hidden behind thumbnail animations.
+        win32::anim_overlay::finish_all();
         // Stop all animations before restoring — we want immediate snap.
         self.animation = AnimationEngine::new(Duration::ZERO, Easing::Linear);
         self.animation.snap = true;
