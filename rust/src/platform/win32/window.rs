@@ -321,6 +321,14 @@ pub fn get_window_rect(raw: u64) -> Option<Rect> {
 /// Falls back silently to individual `set_window_pos` calls if the deferred
 /// handle cannot be allocated (system resource exhaustion).
 pub fn apply_window_positions(positions: &[(u64, Rect)]) {
+    apply_window_positions_inner(positions, false);
+}
+
+pub fn snap_window_positions(positions: &[(u64, Rect)]) {
+    apply_window_positions_inner(positions, true);
+}
+
+fn apply_window_positions_inner(positions: &[(u64, Rect)], repaint: bool) {
     if positions.is_empty() { return; }
     unsafe {
         // Unmaximize any maximized windows before the batch (same as set_window_pos).
@@ -355,14 +363,13 @@ pub fn apply_window_positions(positions: &[(u64, Rect)]) {
             tracing::warn!("EndDeferWindowPos failed: {e:?}");
         }
 
-        // Force each window to process any pending WM_PAINT immediately.
-        // Without this, DWM may composite a frame before the app has painted
-        // the newly-exposed area (e.g. when a window grows), causing a
-        // one-frame black flash.  UpdateWindow is a no-op when the update
-        // region is empty, so there is no overhead for windows that are
-        // moving but not resizing.
-        for &(raw, _) in positions {
-            let _ = UpdateWindow(to_hwnd(raw));
+        // Only force synchronous repaint for snap (final position), not during
+        // animation frames — UpdateWindow cross-process blocks until the target
+        // app finishes painting, which kills throughput at 60fps.
+        if repaint {
+            for &(raw, _) in positions {
+                let _ = UpdateWindow(to_hwnd(raw));
+            }
         }
     }
 }
