@@ -348,12 +348,39 @@ fn layout_mosaic_horizontal(
 ///
 /// The viewport wraps around the array end, so `vp_start + tc` can exceed `n`.
 /// `prev` is the viewport start from the last layout call (0 on first call).
-/// Active window is always placed at the right edge of the viewport (position tc-1),
-/// with tile(s) to its left.  Navigation slides the viewport right:
-///   [1,2]3  →  1[2,3]  →  2[3,1]  →  3[1,2]  →  [1,2]3
-pub fn compute_viewport_start(active: usize, tc: usize, n: usize, _prev: usize) -> usize {
+/// Advance the viewport by `delta` (+1 = right, -1 = left) when the active
+/// window is at the corresponding edge.  Returns the new `vp_start`.
+///
+/// Called by navigate_next / navigate_prev BEFORE advancing the carousel,
+/// so `active` is the current active index and `vp` is the current vp_start.
+pub fn nav_viewport_shift(active: usize, tc: usize, n: usize, vp: usize, delta: i32) -> usize {
     if tc >= n { return 0; }
-    (active + n + 1 - tc) % n
+    let vp  = vp % n;
+    let pos = (active + n - vp) % n; // position of active in viewport (0 = left)
+    let at_edge = if delta > 0 { pos == tc - 1 } else { pos == 0 };
+    if at_edge {
+        (vp as i64 + delta as i64 + n as i64) as usize % n
+    } else {
+        vp
+    }
+}
+
+/// Fallback viewport computation for focus changes that don't go through
+/// navigate_next / navigate_prev (external focus, alt-tab, click, etc.).
+///
+/// Rule:
+/// - If active is already visible in the current viewport → keep vp_start.
+/// - If active is outside (strip) → place it at the right edge so it becomes
+///   visible without knowing the navigation direction.
+pub fn compute_viewport_start(active: usize, tc: usize, n: usize, prev: usize) -> usize {
+    if tc >= n { return 0; }
+    let vp_start = prev % n;
+    let dist = (active + n - vp_start) % n;
+    if dist < tc {
+        vp_start                    // already visible — no shift
+    } else {
+        (active + n + 1 - tc) % n  // not visible — place at right edge
+    }
 }
 
 // ─── tests ────────────────────────────────────────────────────────────────────
@@ -686,26 +713,31 @@ mod tests {
     /// Active can be at any tile position (not always leftmost).
     #[test]
     fn mosaic_viewport_active_at_right() {
-        // Active is always at the right edge (position tc-1).
-        // vp_start = (active + n + 1 - tc) % n
         let (n, tc) = (5, 2);
-        // [_,0] → vp_start = (0+5+1-2)%5 = 4
-        assert_eq!(compute_viewport_start(0, tc, n, 0), 4);
-        // [0,1] → vp_start = (1+5+1-2)%5 = 0
-        assert_eq!(compute_viewport_start(1, tc, n, 0), 0);
-        // [1,2] → vp_start = (2+5+1-2)%5 = 1
-        assert_eq!(compute_viewport_start(2, tc, n, 0), 1);
-        // [2,3] → vp_start = 2
-        assert_eq!(compute_viewport_start(3, tc, n, 0), 2);
-        // [3,4] → vp_start = 3
-        assert_eq!(compute_viewport_start(4, tc, n, 0), 3);
-        // Wrap: [4,0] → vp_start = 4
-        assert_eq!(compute_viewport_start(0, tc, n, 3), 4);
 
-        // tc=3, n=5: active at pos 2 (right edge)
-        // vp_start = (active + 5 + 1 - 3) % 5 = (active + 3) % 5
-        assert_eq!(compute_viewport_start(0, 3, n, 0), 3); // [3,4,0]
-        assert_eq!(compute_viewport_start(2, 3, n, 0), 0); // [0,1,2]
+        // Active already in viewport → no shift.
+        // prev=0, vp=[0,1]: active=0 visible → stay at 0
+        assert_eq!(compute_viewport_start(0, tc, n, 0), 0);
+        // prev=0, vp=[0,1]: active=1 visible → stay at 0
+        assert_eq!(compute_viewport_start(1, tc, n, 0), 0);
+
+        // Active not in viewport → place at right edge.
+        // prev=0, vp=[0,1]: active=2 not visible → vp_start=(2+5+1-2)%5=1 → [1,2]
+        assert_eq!(compute_viewport_start(2, tc, n, 0), 1);
+        // prev=0, vp=[0,1]: active=4 not visible → vp_start=(4+5+1-2)%5=3 → [3,4]
+        assert_eq!(compute_viewport_start(4, tc, n, 0), 3);
+
+        // Navigation sequence: each step active exits right → placed at right edge.
+        // start prev=0, active=2 → vp=1 [1,2]
+        let vp = compute_viewport_start(2, tc, n, 0); assert_eq!(vp, 1);
+        // prev=1, active=3 → vp=2 [2,3]
+        let vp = compute_viewport_start(3, tc, n, vp); assert_eq!(vp, 2);
+        // prev=2, active=4 → vp=3 [3,4]
+        let vp = compute_viewport_start(4, tc, n, vp); assert_eq!(vp, 3);
+        // prev=3, active=0 (wrap) → not visible → vp=(0+5+1-2)%5=4 → [4,0]
+        let vp = compute_viewport_start(0, tc, n, vp); assert_eq!(vp, 4);
+        // prev=4, active=1 (wrap) → not visible → vp=(1+5+1-2)%5=0 → [0,1]
+        let _vp = compute_viewport_start(1, tc, n, vp); assert_eq!(_vp, 0);
     }
 
     /// When the viewport wraps (vp_start+tc > n), tiles span the array boundary.
@@ -738,10 +770,11 @@ mod tests {
             assert_eq!(layout[0].1.width, STRIP_W);
             assert_eq!(layout[1].1.width, STRIP_W);
             assert_eq!(layout[2].1.width, STRIP_W);
-            // Wrap case: active=0, n=5, tc=2 → vp_start=(0+5+1-2)%5=4, vp=[4,0]
+            // Wrap case: active=0, prev=2 (vp=[2,3], active not visible)
+            // → vp_start=(0+5+1-2)%5=4, vp=[4,0]
             let c2 = carousel(5, 0);
             let layout2 = compute_layout(&c2, FHD, DisplayMode::Mosaic { tile_count: 2 }, true,
-                                         LayoutParams::default(), 0);
+                                         LayoutParams::default(), 2);
             assert!(layout2[0].1.width > STRIP_W, "active=0 tile (right, wraps)");
             assert!(layout2[4].1.width > STRIP_W, "windows[4] tile (left, wraps)");
         }
@@ -768,5 +801,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// nav_viewport_shift — spec from docs/viewport.md
+    ///
+    /// NAV_NEXT: if active is at right edge → vp+1, else vp unchanged.
+    /// NAV_PREV: if active is at left edge  → vp-1, else vp unchanged.
+    #[test]
+    fn nav_viewport_shift_spec() {
+        // tc=2, n=4, carousel=[0,1,2,3]
+        let (n, tc) = (4, 2);
+
+        // NAV_NEXT — active not at right edge (pos=0) → no shift
+        assert_eq!(nav_viewport_shift(0, tc, n, 0, 1), 0);
+        // NAV_NEXT — active at right edge (pos=1) → vp+1
+        assert_eq!(nav_viewport_shift(1, tc, n, 0, 1), 1);
+        // NAV_NEXT — active at right edge, vp wraps: vp=[2,3], active=3 (pos=1) → vp=3
+        assert_eq!(nav_viewport_shift(3, tc, n, 2, 1), 3);
+        // NAV_NEXT — vp=[3,0], active=0 (pos=1, right edge) → vp=(3+1)%4=0
+        assert_eq!(nav_viewport_shift(0, tc, n, 3, 1), 0);
+
+        // NAV_PREV — active not at left edge (pos=1) → no shift
+        assert_eq!(nav_viewport_shift(1, tc, n, 0, -1), 0);
+        // NAV_PREV — active at left edge (pos=0) → vp-1
+        assert_eq!(nav_viewport_shift(0, tc, n, 0, -1), 3); // wraps
+        assert_eq!(nav_viewport_shift(2, tc, n, 2, -1), 1);
+
+        // Full NAV_NEXT sequence: [0,1]2 3 → 0 [1,2] 3 → 0 1 [2,3] → 1 2 [3,0] → ...
+        let mut vp = 0usize;
+        // start: active=1 (right edge of [0,1]), NAV_NEXT → vp=1
+        vp = nav_viewport_shift(1, tc, n, vp, 1); assert_eq!(vp, 1);
+        // active=2 (right edge of [1,2]), NAV_NEXT → vp=2
+        vp = nav_viewport_shift(2, tc, n, vp, 1); assert_eq!(vp, 2);
+        // active=3 (right edge of [2,3]), NAV_NEXT → vp=3
+        vp = nav_viewport_shift(3, tc, n, vp, 1); assert_eq!(vp, 3);
+        // active=0 (right edge of [3,0] wrap), NAV_NEXT → vp=0
+        vp = nav_viewport_shift(0, tc, n, vp, 1); assert_eq!(vp, 0);
+
+        // tc=3, n=5: right edge is pos=2
+        let (n, tc) = (5, 3);
+        // active=2 (pos=2, right edge of [0,1,2]) → NAV_NEXT slides
+        assert_eq!(nav_viewport_shift(2, tc, n, 0, 1), 1);
+        // active=1 (pos=1, not at edge) → no slide
+        assert_eq!(nav_viewport_shift(1, tc, n, 0, 1), 0);
+
+        // tc >= n: always 0
+        assert_eq!(nav_viewport_shift(0, 4, 4, 2, 1), 0);
     }
 }

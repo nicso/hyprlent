@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::core::animation::{AnimationEngine, Easing};
 use crate::core::carousel::Carousel;
 use crate::core::focus::{FocusMachine, OnForegroundDecision, TickHealResult};
-use crate::core::layout::{compute_layout, compute_viewport_start, DEFAULT_ACTIVE_FRAC};
+use crate::core::layout::{compute_layout, compute_viewport_start, nav_viewport_shift, DEFAULT_ACTIVE_FRAC};
 use crate::core::model::{Direction, DisplayMode, Rect, WindowId};
 use super::win32;
 
@@ -373,6 +373,9 @@ impl AppState {
             log!("navigate_prev: no active monitor");
             return;
         };
+        // Update viewport BEFORE moving the carousel so we can read the current
+        // active position.  If active is at the left edge → slide viewport left.
+        self.nav_shift_viewport(hmon, -1);
         if let Some(c) = self.carousels.get_mut(&hmon) {
             let src = c.active().map(|w| w.0);
             c.prev();
@@ -395,6 +398,9 @@ impl AppState {
             log!("navigate_next: no active monitor");
             return;
         };
+        // Update viewport BEFORE moving the carousel so we can read the current
+        // active position.  If active is at the right edge → slide viewport right.
+        self.nav_shift_viewport(hmon, 1);
         if let Some(c) = self.carousels.get_mut(&hmon) {
             let src = c.active().map(|w| w.0);
             c.next();
@@ -407,6 +413,19 @@ impl AppState {
                 win32::set_foreground_window(target.0);
             }
         }
+    }
+
+    /// Slide the viewport by `delta` (+1 or -1) if the active window is at the
+    /// corresponding edge of the viewport.  Called before c.next()/c.prev().
+    fn nav_shift_viewport(&mut self, hmon: isize, delta: i32) {
+        let n  = match self.carousels.get(&hmon) { Some(c) => c.len(), None => return };
+        let tc = self.tile_counts.get(&hmon).copied()
+            .unwrap_or(self.config.tile_count_default)
+            .min(n).max(1);
+        let vp  = self.vp_starts.get(&hmon).copied().unwrap_or(0);
+        let idx = self.carousels.get(&hmon).map(|c| c.active_index()).unwrap_or(0);
+        let new_vp = nav_viewport_shift(idx, tc, n, vp, delta);
+        self.vp_starts.insert(hmon, new_vp);
     }
 
     // ─── Family navigation ────────────────────────────────────────────────────
