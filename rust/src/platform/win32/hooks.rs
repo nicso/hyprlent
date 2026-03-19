@@ -9,10 +9,10 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    PostThreadMessageW, RegisterClassExW, SetWindowsHookExW,
+    PeekMessageW, PostThreadMessageW, RegisterClassExW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx,
     HHOOK, KBDLLHOOKSTRUCT, MSG, WNDCLASSEXW,
-    WH_KEYBOARD_LL, WS_EX_NOACTIVATE, WS_OVERLAPPED,
+    WH_KEYBOARD_LL, WS_EX_NOACTIVATE, WS_OVERLAPPED, PM_REMOVE,
 };
 
 // ─── Raw Win32 constants ──────────────────────────────────────────────────────
@@ -348,6 +348,11 @@ pub fn message_loop(
             if msg.message == WM_HOTKEY {
                 on_hotkey(msg.wParam.0 as i32);
             } else if msg.message == WM_TICK {
+                // Drain any WM_TICK messages that piled up while the main thread
+                // was busy — only the latest one matters.  Mirrors the natural
+                // behaviour of WM_TIMER which is never queued more than once.
+                let mut dummy = MSG::default();
+                while PeekMessageW(&mut dummy, None, WM_TICK, WM_TICK, PM_REMOVE).as_bool() {}
                 on_tick();
             } else if msg.message == WM_HYPRLENT_DISPLAY_CHANGE {
                 on_display_change();

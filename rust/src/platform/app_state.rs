@@ -63,6 +63,10 @@ pub struct AppState {
     reload_last_check: std::time::Instant,
     /// Cached exe stem per HWND — avoids repeated OpenProcess/QueryFullProcessImageName.
     exe_cache:         HashMap<u64, String>,
+    /// Last known on-screen rect for each window — updated whenever a window is
+    /// placed as a tile/active.  Used to animate from a meaningful position when
+    /// a window returns from strip (where it was parked off-screen).
+    last_tile_rect:    HashMap<u64, Rect>,
     /// Windows tracked without a title yet (EVENT_SYSTEM_FOREGROUND fired before title was set).
     /// Re-validated after 500ms; removed if still invalid.
     pending_validation: Vec<(u64, std::time::Instant)>,
@@ -100,6 +104,7 @@ impl AppState {
             config_path,
             animation,
             vp_starts: HashMap::new(),
+            last_tile_rect: HashMap::new(),
             exe_cache: HashMap::new(),
             pending_validation: Vec::new(),
             pending_candidates: Vec::new(),
@@ -304,6 +309,7 @@ impl AppState {
     pub fn on_destroyed(&mut self, hwnd: u64) {
         self.focus.on_destroyed(hwnd);
         self.animation.clear(hwnd);
+        self.last_tile_rect.remove(&hwnd);
         self.exe_cache.remove(&hwnd);
         if let Some(hmon) = self.win_monitor.remove(&hwnd) {
             log!("on_destroyed 0x{hwnd:X} mon={hmon}");
@@ -627,12 +633,19 @@ impl AppState {
                 log!("  {label} 0x{:X} \"{}\" ({},{} {}x{})",
                      wid.0, win32::get_window_title_raw(wid.0),
                      rect.x, rect.y, rect.width, rect.height);
-                // Start/redirect animation from current position to target.
+                // Determine the start position for animation.  Priority:
+                //  1. Current in-flight animation position (mid-redirect).
+                //  2. Actual OS window rect (tile was already on screen).
+                //  3. Last known tile rect (window is returning from strip/park).
+                //  4. Target rect (no history — snap).
                 let from = self.animation.current_rect(wid.0)
-                    .or_else(|| win32::get_window_rect(wid.0))
+                    .or_else(|| {
+                        let r = win32::get_window_rect(wid.0)?;
+                        if r.x < -1000 || r.y < -1000 { None } else { Some(r) }
+                    })
+                    .or_else(|| self.last_tile_rect.get(&wid.0).copied())
                     .unwrap_or(*rect);
-                // Never animate from a parked/off-screen position (x or y < -1000).
-                let from = if from.x < -1000 || from.y < -1000 { *rect } else { from };
+                self.last_tile_rect.insert(wid.0, *rect);
                 self.animation.set_target(wid.0, from, *rect);
                 if self.animation.is_animating(wid.0) {
                     self.positioned.insert(wid.0);
@@ -903,17 +916,10 @@ impl AppState {
         // Advance all active animations.
         let (animated, finished) = self.animation.tick();
 
-        // Complete finished animations.
-        for &id in &finished {
-            self.positioned.insert(id);
-        }
-
-        // Apply animated positions directly via SetWindowPos.
-        let active_frames: Vec<(u64, Rect)> = animated.iter()
-            .filter(|&&(id, _)| !finished.contains(&id))
-            .copied()
-            .collect();
-        if !active_frames.is_empty() { win32::apply_window_positions(&active_frames); }
+        // Apply all animated positions — including the final-frame rect for
+        // animations that just finished (tick() samples target before removing).
+        if !animated.is_empty() { win32::apply_window_positions(&animated); }
+        for &id in &finished { self.positioned.insert(id); }
 
         // Keep border in sync with the active window's animated position.
         // Without this the border snaps to the target while the window is still
