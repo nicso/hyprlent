@@ -163,7 +163,7 @@ pub fn is_active(src: u64) -> bool { lock().contains_key(&src) }
 ///   off-screen at the final size so the app repaints there during animation.
 /// - Redirect: updates the stored final rect and moves the parked window to
 ///   the new off-screen position with the new final size.
-pub fn begin(src: u64, final_rect: Rect) {
+pub fn begin(src: u64, from_rect: Rect, final_rect: Rect) {
     let overlay_raw = OVERLAY_RAW.load(Ordering::Relaxed);
     if overlay_raw == 0 { return; }
 
@@ -191,6 +191,26 @@ pub fn begin(src: u64, final_rect: Rect) {
             }
         };
 
+        // 2. Immediately show thumbnail at from_rect BEFORE parking — prevents one
+        //    DWM frame where neither window nor thumbnail is visible (desktop flash).
+        let vx = OVERLAY_VX.load(Ordering::Relaxed);
+        let vy = OVERLAY_VY.load(Ordering::Relaxed);
+        let show_props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNF_RECTDESTINATION | DWM_TNF_VISIBLE | DWM_TNF_SOURCECLIENTONLY,
+            rcDestination: windows::Win32::Foundation::RECT {
+                left:   from_rect.x                    - vx,
+                top:    from_rect.y                    - vy,
+                right:  from_rect.x + from_rect.width  - vx,
+                bottom: from_rect.y + from_rect.height - vy,
+            },
+            fVisible: BOOL(1),
+            opacity:  255,
+            ..Default::default()
+        };
+        let _ = DwmUpdateThumbnailProperties(thumb, &show_props);
+        alog!("SHOW_AT 0x{src:X} from=({},{} {}x{}) [before park]",
+            from_rect.x, from_rect.y, from_rect.width, from_rect.height);
+
         lock().insert(src, Entry {
             thumb,
             begin_time:   Instant::now(),
@@ -201,7 +221,7 @@ pub fn begin(src: u64, final_rect: Rect) {
         alog!("BEGIN   0x{src:X} thumb=0x{thumb:X} target=({},{} {}x{})",
             final_rect.x, final_rect.y, final_rect.width, final_rect.height);
 
-        // 2. Park off-screen at the final size.  Window is invisible (off-screen)
+        // 3. Park off-screen at the final size.  Window is invisible (off-screen)
         //    but DWM continues compositing it — thumbnail stays live.  The app
         //    repaints at the correct final dimensions while animation runs.
         park_at_size(src, final_rect);

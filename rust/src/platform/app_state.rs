@@ -644,7 +644,7 @@ impl AppState {
                 if self.animation.is_animating(wid.0) {
                     // Begin (or redirect) the DWM thumbnail animation: cloak the window
                     // and move it to its final rect immediately so it can repaint there.
-                    win32::anim_overlay::begin(wid.0, *rect);
+                    win32::anim_overlay::begin(wid.0, from, *rect);
                     self.positioned.insert(wid.0);
                 } else {
                     // Snap mode or same target — no animation needed.
